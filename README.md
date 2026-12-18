@@ -1,3 +1,21 @@
+> [!NOTE]
+> **DeepLeap / YUKE Fork (`yuke-design-preview`, based on [Koimsurai/Arke `v0.14.0`](https://github.com/Koimsurai/Arke/releases/tag/v0.14.0), GNU AGPL v3)**  
+> Adds native pure-Rust previews & thumbnails for **C4D, PSD/PSB, AI, AE, Blender, EXR, HDR, and TGA** — zero third-party shell codecs, ~150 MB RAM after heavy 1.4 GB PSB / 4K HDR browsing.  
+> **[Download `v0.14.0-yuke` (Windows x64)](https://github.com/DeepLeap/Arke/releases/tag/v0.14.0-yuke)** · **[Full Diff vs `v0.14.0`](https://github.com/DeepLeap/Arke/compare/v0.14.0...yuke-design-preview)** · **[简体中文说明](README.zh-CN.md)**
+
+### What's Added in This Fork
+
+| Format | Native Pipeline & Key Optimizations |
+| :--- | :--- |
+| **Photoshop (`.psd` / `.psb`)** | Streaming forward-only Rust decoder (`crates/formats/src/psd.rs`) that skips layer blocks and downsamples scanlines on the fly; supports 1/8/16/32-bit, Bitmap/Gray/Indexed/RGB/CMYK/Duotone/Lab, Raw/PackBits/ZIP/ZIP+Predictor, resource `1057` merged-data check, linear-space white-matte un-premultiplication for 32-bit HDR + ACES Filmic tone mapping, and true document dimensions in the details pane. |
+| **Cinema 4D (`.c4d`)** | Fast structured header path + full JPEG marker state machine (skips EXIF inner `FF D9`) and PNG chunk parser (`crates/formats/src/design.rs`). |
+| **Blender (`.blend`)** | Pure-Rust `TEST` viewport thumbnail reader (`crates/formats/src/blend.rs`) supporting raw, Gzip, and Zstd streams plus Blender 5.0+ 17-byte headers with OpenGL vertical flip. |
+| **Illustrator (`.ai`)** | Vector PDF artboard rendering in both the preview pane and icon grid (isolated in Arke's thumbnail host, `crates/app/src/media.rs`). |
+| **After Effects (`.aep` / `.aet` / `.aepx`)** | Native binary RIFX & XML project tree reader (`crates/formats/src/aep.rs`): displays AE version, OCIO config, sorted composition list (dimensions, FPS, layers), relative footage relocation with offline-drive negative caching, and linked visual covers (incl. `.exr`/`.hdr`/`.tga` sequences), localized across all 15 UI languages. |
+| **OpenEXR / Radiance HDR / TGA** | ACES Filmic tone-mapped previews & grid thumbnails for `.exr`/`.hdr`, plus strict 18-byte Truevision `.tga` header detection safely isolated from `.cur` cursor sniffing (`crates/core/src/thumbs.rs`). |
+
+---
+
 <p align="center"><img src="crates/app/assets/brand/arke.svg" width="96" alt="Arke logo"></p>
 
 <h1 align="center">Arke</h1>

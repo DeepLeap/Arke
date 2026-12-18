@@ -1,3 +1,21 @@
+> [!NOTE]
+> **DeepLeap / YUKE 增强分支（`yuke-design-preview`，基于官方 [Koimsurai/Arke `v0.14.0`](https://github.com/Koimsurai/Arke/releases/tag/v0.14.0)，遵循 GNU AGPL v3 协议）**  
+> 纯 Rust 原生增强 **C4D / PSD / PSB / AI / AE / Blender / EXR / HDR / TGA** 网格缩略图、右侧预览窗格与空格放大，彻底告别第三方外壳插件，连续预览 1.4 GB PSB 与 4K HDR 后整机内存占用仅 ~150 MB。  
+> **[下载 `v0.14.0-yuke`（Windows x64）](https://github.com/DeepLeap/Arke/releases/tag/v0.14.0-yuke)** · **[查看相对 `v0.14.0` 全部改动](https://github.com/DeepLeap/Arke/compare/v0.14.0...yuke-design-preview)** · **[English README](README.md)**
+
+### 本分支核心增强
+
+| 格式 | 原生解码管线与关键优化 |
+| :--- | :--- |
+| **Photoshop（`.psd` / `.psb`）** | 纯 Rust 单向流式解码器（`crates/formats/src/psd.rs`）：直接跳过图层区并边读边抽行降采样；完整支持 1/8/16/32 位色深、Bitmap/灰度/索引/RGB/CMYK/双色调/Lab、Raw/PackBits/ZIP/ZIP+Predictor；校验 `1057` 合并层标记、32-bit HDR 线性空间去白底 + ACES Filmic 色调映射，信息栏显示真实文档像素尺寸。 |
+| **Cinema 4D（`.c4d`）** | 结构化头部快路径 + 完整 JPEG Marker 状态机（自动跳过 EXIF 内嵌假尾标）与 PNG 块解析（`crates/formats/src/design.rs`），不加载三维模型秒出视口图。 |
+| **Blender（`.blend`）** | 纯 Rust `TEST` 视口缩略图提取器（`crates/formats/src/blend.rs`），支持未压缩 / Gzip / Zstd 以及 Blender 5.0+ 新版 17 字节头，自动校正 OpenGL 上下翻转。 |
+| **Illustrator（`.ai`）** | 兼容 `%PDF-` 的文件在网格缩略图与右侧预览窗格均直出高清矢量渲染页，通过独立子进程隔离防崩溃（`crates/app/src/media.rs`）。 |
+| **After Effects（`.aep` / `.aet` / `.aepx`）** | 原生解析二进制 RIFX 与 XML 工程树（`crates/formats/src/aep.rs`）：展示 AE 版本号、OCIO 色彩配置、按层数排序的合成列表（分辨率/帧率/层数）、跨盘相对路径自动重定位与离线盘负缓存，支持抽取关联渲染图或 `.exr`/`.hdr`/`.tga` 序列作顶部封面，适配 Arke 全 15 种界面语言。 |
+| **OpenEXR / Radiance HDR / TGA** | `.exr` / `.hdr` 内置 ACES Filmic 色调映射，网格/预览/缩放全链路打通；`.tga` 采用严格 18 字节头部识别，并与 `.cur` 光标头防碰撞（`crates/core/src/thumbs.rs`）。 |
+
+---
+
 <p align="center"><img src="crates/app/assets/brand/arke.svg" width="96" alt="Arke 标志"></p>
 
 <h1 align="center">Arke</h1>
