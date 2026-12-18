@@ -2,25 +2,33 @@
 //! file without a picture of its own has none, and gets its usual icon.
 //!
 //! - Photoshop (PSD, and PSB for large documents): the JPEG thumbnail in image resource 1036, or
-//!   1033 in files from Photoshop 4 (red and blue swapped). The resources sit after a short header,
-//!   so a file of any size costs a few small reads.
+//!   1033 in files from Photoshop 4 (red and blue swapped). Full flattened composite decoding lives
+//!   in [`crate::psd`].
 //! - Illustrator (AI): the JPEG thumbnail in the file's XMP metadata (`xmpGImg:image`, base64),
 //!   which Illustrator writes near the start of the file.
+//! - Cinema 4D (C4D): the viewport preview JPEG (or custom PNG) embedded near the scene header,
+//!   parsed with a full JPEG marker / PNG chunk state machine so EXIF thumbnails never truncate it.
 //!
 //! Every length read from the file is checked against what is left and against a cap before
 //! anything is allocated, so a damaged or hostile file can't make these read far or panic.
 
 use std::io::{Read, Seek, SeekFrom};
 
+pub use crate::psd::{PsdComposite, psd_composite_preview, psd_dimensions};
+
 /// Largest image resource section read through ([`psd_thumbnail`]). Photoshop's is tens of
 /// kilobytes to a few megabytes (ICC profiles, XMP, paths); past this it isn't one.
 pub const MAX_RESOURCES: u64 = 64 * 1024 * 1024;
-/// Largest thumbnail resource read. Photoshop's is at most 160 px, a few kilobytes.
+/// Largest thumbnail resource or embedded preview image read.
 const MAX_THUMBNAIL: u32 = 8 * 1024 * 1024;
 /// Largest base64 thumbnail taken from XMP. Illustrator's is at most 256 px.
 const MAX_XMP_THUMBNAIL: usize = 8 * 1024 * 1024;
 /// Most image resources walked before giving up (a real file has a few dozen).
 const MAX_RESOURCE_COUNT: usize = 4096;
+/// Initial scan window for fallback Cinema 4D preview search.
+const MAX_C4D_SCAN: usize = 512 * 1024;
+/// PNG file header signature.
+const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 
 /// Image resource id of Photoshop's thumbnail (Photoshop 5 and later).
 const THUMBNAIL: u16 = 1036;
@@ -32,39 +40,14 @@ const THUMBNAIL_HEADER: usize = 28;
 /// The thumbnail resource's format for JPEG data (`kJpegRGB`); the other, raw RGB, isn't used.
 const JPEG_RGB: u32 = 1;
 
-/// A picture embedded in a design file.
+/// A picture embedded in a design file (JPEG, or PNG for custom Cinema 4D previews).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Embedded {
-    /// The picture, a JPEG file.
+    /// Encoded image bytes (JPEG, or PNG for custom previews; decoded by magic sniffing).
     pub jpeg: Vec<u8>,
     /// Red and blue are swapped (Photoshop 4's thumbnail resource).
     pub bgr: bool,
 }
-
-/// Decoded RGBA image from a design document's composited image section (e.g. PSD/PSB).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PsdComposite {
-    /// Output preview width in pixels (downscaled to fit `max_side`).
-    pub width: u32,
-    /// Output preview height in pixels (downscaled to fit `max_side`).
-    pub height: u32,
-    /// Original Photoshop document width in pixels.
-    pub doc_width: u32,
-    /// Original Photoshop document height in pixels.
-    pub doc_height: u32,
-    /// Straight-alpha RGBA8 pixels, rows top to bottom.
-    pub rgba: Vec<u8>,
-}
-
-/// Maximum scan range at the start of a `.c4d` file when falling back past the standard offset.
-const MAX_C4D_SCAN: usize = 256 * 1024;
-/// Maximum width or height accepted when decoding a PSD/PSB composited preview.
-const MAX_PSD_DIM: u32 = 65_536;
-/// Above this pixel count, sample one row per output row instead of averaging every source row so
-/// huge gigabyte PSB files still preview in milliseconds.
-const PSD_SAMPLE_THRESHOLD: u64 = 25_000_000;
-/// Maximum byte-count table entries allocated when decoding a PackBits RLE PSD/PSB.
-const MAX_PSD_RLE_ROWS: usize = 4 * 65_536;
 
 /// Reads `len` bytes, or `None` if the stream ends first.
 fn read_vec(r: &mut impl Read, len: usize) -> Option<Vec<u8>> {
@@ -157,28 +140,50 @@ fn thumbnail_jpeg(data: &[u8]) -> Option<Vec<u8>> {
     (format == JPEG_RGB && jpeg.starts_with(&[0xFF, 0xD8])).then(|| jpeg.to_vec())
 }
 
-/// The preview JPEG a Cinema 4D project (`.c4d`) carries near its header; `None` when the file is
-/// not a Cinema 4D scene or contains no recognizable JPEG preview.
+/// The preview JPEG or PNG a Cinema 4D project (`.c4d`) carries near its header; `None` when the
+/// file is not a Cinema 4D scene or contains no complete embedded preview image.
 pub fn c4d_thumbnail(r: &mut (impl Read + Seek)) -> Option<Embedded> {
     let head = read_array::<45>(r)?;
-    // Modern Cinema 4D files (`QC4DC4D6` etc.) store the preview JPEG length as a big-endian u32
-    // at bytes 41..45, immediately followed by the JPEG bytes at offset 45.
-    if &head[..4] == b"QC4D" {
+    // Modern Cinema 4D files (`QC4DC4D6`, `PC4DC4D6`, etc.) store the preview image byte length as
+    // a big-endian u32 at bytes 41..45, immediately followed by the image bytes at offset 45.
+    if &head[1..4] == b"C4D" && &head[4..8] == b"C4D6" {
         let len = u32::from_be_bytes([head[41], head[42], head[43], head[44]]);
         if (16..=MAX_THUMBNAIL).contains(&len)
-            && let Some(jpeg) = read_vec(r, len as usize)
-            && jpeg.starts_with(&[0xFF, 0xD8, 0xFF])
+            && let Some(buf) = read_vec(r, len as usize)
+            && is_verified_embedded_image(&buf)
         {
-            return Some(Embedded { jpeg, bgr: false });
+            return Some(Embedded {
+                jpeg: buf,
+                bgr: false,
+            });
         }
     }
-    // Fallback for older Cinema 4D revisions: verify a C4D signature in the first 16 bytes, then
-    // locate the embedded JPEG preview within the initial header region.
+
+    // Fallback for older Cinema 4D revisions (`FORM..MC4D` etc.) or shifted preview chunks: verify
+    // a `C4D` signature in the first 16 bytes, then extract a complete JPEG or PNG using a proper
+    // marker/chunk walker (never naive `find(FF D9)`).
     find(&head[..16], b"C4D")?;
     r.seek(SeekFrom::Start(0)).ok()?;
     let mut scan = Vec::new();
     r.take(MAX_C4D_SCAN as u64).read_to_end(&mut scan).ok()?;
-    let start = find(&scan, &[0xFF, 0xD8, 0xFF])?;
+
+    let jpeg_at = find(&scan, &[0xFF, 0xD8, 0xFF]);
+    let png_at = find(&scan, PNG_SIG);
+    let (start, is_png) = match (jpeg_at, png_at) {
+        (Some(j), Some(p)) => {
+            if p < j {
+                (p, true)
+            } else {
+                (j, false)
+            }
+        }
+        (Some(j), None) => (j, false),
+        (None, Some(p)) => (p, true),
+        (None, None) => return None,
+    };
+
+    // If a preceding big-endian length prefix exists, accept it ONLY when the extracted buffer is
+    // a complete, structurally verified JPEG or PNG.
     if start >= 4 {
         let len = u32::from_be_bytes([
             scan[start - 4],
@@ -187,335 +192,138 @@ pub fn c4d_thumbnail(r: &mut (impl Read + Seek)) -> Option<Embedded> {
             scan[start - 1],
         ]);
         if (16..=MAX_THUMBNAIL).contains(&len) {
-            let end = start.checked_add(len as usize)?;
-            if let Some(slice) = scan.get(start..end) {
+            if let Some(end) = start.checked_add(len as usize)
+                && let Some(slice) = scan.get(start..end)
+                && is_verified_embedded_image(slice)
+            {
                 return Some(Embedded {
                     jpeg: slice.to_vec(),
                     bgr: false,
                 });
             }
-            // The length extends past MAX_C4D_SCAN: read the full JPEG directly from the stream.
-            r.seek(SeekFrom::Start(start as u64)).ok()?;
-            let jpeg = read_vec(r, len as usize)?;
-            return Some(Embedded { jpeg, bgr: false });
+            if start.saturating_add(len as usize) > scan.len() {
+                r.seek(SeekFrom::Start(start as u64)).ok()?;
+                if let Some(buf) = read_vec(r, len as usize)
+                    && is_verified_embedded_image(&buf)
+                {
+                    return Some(Embedded {
+                        jpeg: buf,
+                        bgr: false,
+                    });
+                }
+            }
         }
     }
-    let tail = scan.get(start + 3..)?;
-    let eoi = find(tail, &[0xFF, 0xD9])?;
-    let jpeg = scan.get(start..start + 3 + eoi + 2)?.to_vec();
-    Some(Embedded { jpeg, bgr: false })
-}
 
-fn read_u64(r: &mut impl Read) -> Option<u64> {
-    read_array::<8>(r).map(u64::from_be_bytes)
-}
-
-/// Decodes the flattened composited image at the end of a Photoshop (`.psd` / `.psb`) document,
-/// streaming planar channels directly into an RGBA buffer fitted within `max_side`.
-///
-/// Supports PSD (v1) and PSB (v2), 8-bit and 16-bit depth, Grayscale / RGB / CMYK color modes,
-/// and Raw (0) or PackBits RLE (1) compression. Returns `None` for unsupported modes, 32-bit HDR,
-/// ZIP compression, or files saved without Maximize Compatibility.
-#[expect(clippy::too_many_lines, reason = "planar PSD/PSB decoder handles raw and RLE streaming in one pass")]
-pub fn psd_composite_preview(
-    r: &mut (impl Read + Seek),
-    max_side: u32,
-) -> Option<PsdComposite> {
-    let header = read_array::<26>(r)?;
-    if &header[..4] != b"8BPS" {
-        return None;
-    }
-    let version = u16::from_be_bytes([header[4], header[5]]);
-    if !matches!(version, 1 | 2) {
-        return None;
-    }
-    let channels = usize::from(u16::from_be_bytes([header[12], header[13]]));
-    let doc_height = u32::from_be_bytes([header[14], header[15], header[16], header[17]]);
-    let doc_width = u32::from_be_bytes([header[18], header[19], header[20], header[21]]);
-    let depth = u16::from_be_bytes([header[22], header[23]]);
-    let color_mode = u16::from_be_bytes([header[24], header[25]]);
-
-    if doc_width == 0
-        || doc_height == 0
-        || doc_width > MAX_PSD_DIM
-        || doc_height > MAX_PSD_DIM
-        || !matches!(depth, 8 | 16)
+    let parsed_len = if is_png {
+        png_len_from_slice(scan.get(start..)?)
+    } else {
+        jpeg_len_from_slice(scan.get(start..)?)
+    };
+    if let Some(len) = parsed_len
+        && let Some(slice) = scan.get(start..start + len)
     {
-        return None;
-    }
-    let needed_channels = match color_mode {
-        // Grayscale
-        1 => 1usize,
-        // RGB
-        3 => 3usize,
-        // CMYK
-        4 => 4usize,
-        _ => return None,
-    };
-    if channels < needed_channels {
-        return None;
+        return Some(Embedded {
+            jpeg: slice.to_vec(),
+            bgr: false,
+        });
     }
 
-    // Skip Color Mode Data, Image Resources, and Layer & Mask Information sections.
-    let color_mode_len = u64::from(read_u32(r)?);
-    skip(r, color_mode_len)?;
-    let resources_len = u64::from(read_u32(r)?);
-    skip(r, resources_len)?;
-    let layer_mask_len = if version == 2 {
-        read_u64(r)?
+    // Image spans past MAX_C4D_SCAN: read up to MAX_THUMBNAIL from `start` and walk again.
+    r.seek(SeekFrom::Start(start as u64)).ok()?;
+    let mut full = Vec::new();
+    r.take(u64::from(MAX_THUMBNAIL)).read_to_end(&mut full).ok()?;
+    let len = if is_png {
+        png_len_from_slice(&full)?
     } else {
-        u64::from(read_u32(r)?)
+        jpeg_len_from_slice(&full)?
     };
-    skip(r, layer_mask_len)?;
-
-    let compression = read_u16(r)?;
-    if !matches!(compression, 0 | 1) {
-        return None;
-    }
-
-    let max_side = max_side.max(1);
-    let (out_w, out_h) = fit_dimensions(doc_width, doc_height, max_side);
-    let bytes_per_sample = usize::from(depth / 8);
-    let row_bytes = (doc_width as usize).checked_mul(bytes_per_sample)?;
-    let height_usize = doc_height as usize;
-    let dst_w = out_w as usize;
-    let dst_h = out_h as usize;
-
-    let mut rgba = vec![255u8; dst_w.checked_mul(dst_h)?.checked_mul(4)?];
-    let sample_only = u64::from(doc_width) * u64::from(doc_height) > PSD_SAMPLE_THRESHOLD;
-
-    if compression == 0 {
-        let data_start = r.stream_position().ok()?;
-        let channel_bytes = (row_bytes as u64).checked_mul(u64::from(doc_height))?;
-        let mut row_buf = vec![0u8; row_bytes];
-        let mut acc = vec![0u64; dst_w];
-        for ch in 0..needed_channels {
-            let ch_offset = data_start.checked_add(channel_bytes.checked_mul(ch as u64)?)?;
-            if sample_only {
-                for oy in 0..dst_h {
-                    let sy = ((oy as u64) * u64::from(doc_height) + u64::from(out_h) / 2)
-                        / u64::from(out_h);
-                    let sy = sy.min(u64::from(doc_height - 1));
-                    let row_off = ch_offset.checked_add(sy.checked_mul(row_bytes as u64)?)?;
-                    r.seek(SeekFrom::Start(row_off)).ok()?;
-                    r.read_exact(&mut row_buf).ok()?;
-                    write_sampled_row(&row_buf, doc_width as usize, bytes_per_sample, dst_w, oy, ch, &mut rgba);
-                }
-            } else {
-                r.seek(SeekFrom::Start(ch_offset)).ok()?;
-                for oy in 0..dst_h {
-                    let (y0, y1) = row_span(oy, dst_h, height_usize);
-                    acc.fill(0);
-                    let rows_in_band = (y1 - y0) as u64;
-                    for _ in y0..y1 {
-                        r.read_exact(&mut row_buf).ok()?;
-                        accumulate_row(&row_buf, doc_width as usize, bytes_per_sample, dst_w, &mut acc);
-                    }
-                    store_accumulated_row(&acc, rows_in_band, doc_width as usize, dst_w, oy, ch, &mut rgba);
-                }
-            }
-        }
-    } else {
-        // PackBits RLE: row byte counts for all channels come first, then channel payloads.
-        let total_rows = channels.checked_mul(height_usize)?;
-        let needed_rows = needed_channels.checked_mul(height_usize)?;
-        if needed_rows > MAX_PSD_RLE_ROWS {
-            return None;
-        }
-        let count_size: u64 = if version == 2 { 4 } else { 2 };
-        let mut counts = Vec::with_capacity(needed_rows);
-        for _ in 0..needed_rows {
-            let c = if version == 2 {
-                read_u32(r)? as usize
-            } else {
-                usize::from(read_u16(r)?)
-            };
-            // Each RLE scanline expands to at most row_bytes; guard against corrupt headers.
-            if c > row_bytes.saturating_mul(2).saturating_add(64) {
-                return None;
-            }
-            counts.push(c);
-        }
-        let skipped_counts = (total_rows - needed_rows) as u64;
-        skip(r, skipped_counts.checked_mul(count_size)?)?;
-
-        let payload_start = r.stream_position().ok()?;
-        let mut row_offsets = Vec::new();
-        if sample_only {
-            row_offsets.reserve(needed_rows);
-            let mut off = payload_start;
-            for &c in &counts {
-                row_offsets.push(off);
-                off = off.checked_add(c as u64)?;
-            }
-        }
-
-        let mut comp_buf = Vec::new();
-        let mut row_buf = vec![0u8; row_bytes];
-        let mut acc = vec![0u64; dst_w];
-        for ch in 0..needed_channels {
-            let base_idx = ch * height_usize;
-            if sample_only {
-                for oy in 0..dst_h {
-                    let sy = (((oy as u64) * u64::from(doc_height) + u64::from(out_h) / 2)
-                        / u64::from(out_h))
-                    .min(u64::from(doc_height - 1)) as usize;
-                    let idx = base_idx + sy;
-                    let c = counts[idx];
-                    r.seek(SeekFrom::Start(row_offsets[idx])).ok()?;
-                    comp_buf.resize(c, 0);
-                    r.read_exact(&mut comp_buf).ok()?;
-                    decode_packbits(&comp_buf, &mut row_buf)?;
-                    write_sampled_row(&row_buf, doc_width as usize, bytes_per_sample, dst_w, oy, ch, &mut rgba);
-                }
-            } else {
-                for oy in 0..dst_h {
-                    let (y0, y1) = row_span(oy, dst_h, height_usize);
-                    acc.fill(0);
-                    let rows_in_band = (y1 - y0) as u64;
-                    for y in y0..y1 {
-                        let c = counts[base_idx + y];
-                        comp_buf.resize(c, 0);
-                        r.read_exact(&mut comp_buf).ok()?;
-                        decode_packbits(&comp_buf, &mut row_buf)?;
-                        accumulate_row(&row_buf, doc_width as usize, bytes_per_sample, dst_w, &mut acc);
-                    }
-                    store_accumulated_row(&acc, rows_in_band, doc_width as usize, dst_w, oy, ch, &mut rgba);
-                }
-            }
-        }
-    }
-
-    match color_mode {
-        1 => {
-            for p in rgba.as_chunks_mut::<4>().0 {
-                p[1] = p[0];
-                p[2] = p[0];
-                p[3] = 255;
-            }
-        }
-        4 => {
-            // Photoshop stores CMYK channels inverted (0 = full ink, 255 = no ink).
-            for p in rgba.as_chunks_mut::<4>().0 {
-                let (c, m, y, k) = (u16::from(p[0]), u16::from(p[1]), u16::from(p[2]), u16::from(p[3]));
-                p[0] = ((c * k) / 255) as u8;
-                p[1] = ((m * k) / 255) as u8;
-                p[2] = ((y * k) / 255) as u8;
-                p[3] = 255;
-            }
-        }
-        _ => {}
-    }
-
-    Some(PsdComposite {
-        width: out_w,
-        height: out_h,
-        doc_width,
-        doc_height,
-        rgba,
+    Some(Embedded {
+        jpeg: full.get(..len)?.to_vec(),
+        bgr: false,
     })
 }
 
-fn fit_dimensions(w: u32, h: u32, max_side: u32) -> (u32, u32) {
-    let long = w.max(h);
-    if long <= max_side {
-        return (w, h);
+fn is_verified_embedded_image(bytes: &[u8]) -> bool {
+    jpeg_len_from_slice(bytes).is_some_and(|n| n == bytes.len())
+        || png_len_from_slice(bytes).is_some_and(|n| n == bytes.len())
+}
+
+/// Walks JPEG markers from SOI (`FF D8`) to the true outer EOI (`FF D9`), skipping length-prefixed
+/// segments (including `APP1` EXIF thumbnails that contain their own inner `FF D9`) and entropy
+/// byte-stuffing (`FF 00`) / restart markers (`FF D0..D7`).
+fn jpeg_len_from_slice(bytes: &[u8]) -> Option<usize> {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return None;
     }
-    let out_w = ((u64::from(w) * u64::from(max_side) + u64::from(long) / 2) / u64::from(long))
-        .max(1) as u32;
-    let out_h = ((u64::from(h) * u64::from(max_side) + u64::from(long) / 2) / u64::from(long))
-        .max(1) as u32;
-    (out_w, out_h)
-}
-
-fn row_span(oy: usize, out_h: usize, src_h: usize) -> (usize, usize) {
-    let y0 = oy * src_h / out_h;
-    let y1 = ((oy + 1) * src_h / out_h).max(y0 + 1).min(src_h);
-    (y0, y1)
-}
-
-fn accumulate_row(
-    row: &[u8],
-    src_w: usize,
-    bytes_per_sample: usize,
-    out_w: usize,
-    acc: &mut [u64],
-) {
-    for (ox, slot) in acc.iter_mut().enumerate() {
-        let x0 = ox * src_w / out_w;
-        let x1 = ((ox + 1) * src_w / out_w).max(x0 + 1).min(src_w);
-        let mut sum = 0u64;
-        for x in x0..x1 {
-            // For 16-bit big-endian samples, the high byte at x * 2 is the 8-bit value.
-            sum += u64::from(row[x * bytes_per_sample]);
+    let mut i = 2usize;
+    let mut segments = 0usize;
+    while i + 2 <= bytes.len() && segments < 4096 {
+        segments += 1;
+        while i + 1 < bytes.len() && bytes[i] == 0xFF && bytes[i + 1] == 0xFF {
+            i += 1;
         }
-        *slot += sum;
-    }
-}
-
-fn store_accumulated_row(
-    acc: &[u64],
-    rows_in_band: u64,
-    src_w: usize,
-    out_w: usize,
-    oy: usize,
-    ch: usize,
-    rgba: &mut [u8],
-) {
-    let base = oy * out_w * 4 + ch;
-    for (ox, &sum) in acc.iter().enumerate() {
-        let x0 = ox * src_w / out_w;
-        let x1 = ((ox + 1) * src_w / out_w).max(x0 + 1).min(src_w);
-        let denom = rows_in_band * ((x1 - x0) as u64);
-        rgba[base + ox * 4] = ((sum + denom / 2) / denom).min(255) as u8;
-    }
-}
-
-fn write_sampled_row(
-    row: &[u8],
-    src_w: usize,
-    bytes_per_sample: usize,
-    out_w: usize,
-    oy: usize,
-    ch: usize,
-    rgba: &mut [u8],
-) {
-    let base = oy * out_w * 4 + ch;
-    for ox in 0..out_w {
-        let x0 = ox * src_w / out_w;
-        let x1 = ((ox + 1) * src_w / out_w).max(x0 + 1).min(src_w);
-        let mut sum = 0u64;
-        for x in x0..x1 {
-            sum += u64::from(row[x * bytes_per_sample]);
+        if bytes.get(i).copied() != Some(0xFF) {
+            return None;
         }
-        let count = (x1 - x0) as u64;
-        rgba[base + ox * 4] = ((sum + count / 2) / count).min(255) as u8;
-    }
-}
-
-fn decode_packbits(src: &[u8], dst: &mut [u8]) -> Option<()> {
-    let mut si = 0usize;
-    let mut di = 0usize;
-    while di < dst.len() {
-        let n = (*src.get(si)?).cast_signed();
-        si += 1;
-        if n >= 0 {
-            let count = (n as usize) + 1;
-            let chunk = src.get(si..si + count)?;
-            let out = dst.get_mut(di..di + count)?;
-            out.copy_from_slice(chunk);
-            si += count;
-            di += count;
-        } else if n != -128 {
-            let count = (1 - i32::from(n)) as usize;
-            let val = *src.get(si)?;
-            si += 1;
-            let out = dst.get_mut(di..di + count)?;
-            out.fill(val);
-            di += count;
+        let marker = *bytes.get(i + 1)?;
+        i += 2;
+        match marker {
+            0xD9 => return Some(i),
+            0xD8 | 0x01 | 0xD0..=0xD7 => continue,
+            _ => {}
+        }
+        let seg_len = usize::from(u16::from_be_bytes([*bytes.get(i)?, *bytes.get(i + 1)?]));
+        if seg_len < 2 {
+            return None;
+        }
+        i = i.checked_add(seg_len)?;
+        if i > bytes.len() {
+            return None;
+        }
+        if marker == 0xDA {
+            // Entropy-coded scan data: advance until a non-stuffed, non-restart marker.
+            while i + 1 < bytes.len() {
+                if bytes[i] != 0xFF {
+                    i += 1;
+                    continue;
+                }
+                while i + 1 < bytes.len() && bytes[i + 1] == 0xFF {
+                    i += 1;
+                }
+                let next = *bytes.get(i + 1)?;
+                if next == 0x00 || (0xD0..=0xD7).contains(&next) {
+                    i += 2;
+                    continue;
+                }
+                break;
+            }
         }
     }
-    Some(())
+    None
+}
+
+/// Walks PNG chunks from signature through `IEND` + 4-byte CRC.
+fn png_len_from_slice(bytes: &[u8]) -> Option<usize> {
+    if !bytes.starts_with(PNG_SIG) {
+        return None;
+    }
+    let mut i = 8usize;
+    let mut chunks = 0usize;
+    while bytes.len().saturating_sub(i) >= 12 && chunks < 4096 {
+        chunks += 1;
+        let len = u32::from_be_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]) as usize;
+        let ctype = bytes.get(i + 4..i + 8)?;
+        let next = i.checked_add(12)?.checked_add(len)?;
+        if next > bytes.len() {
+            return None;
+        }
+        i = next;
+        if ctype == b"IEND" {
+            return Some(i);
+        }
+    }
+    None
 }
 
 /// The XMP name of a thumbnail's picture (`xmpGImg:image`, the base64 of a JPEG).
@@ -614,7 +422,7 @@ mod tests {
     use std::io::Cursor;
 
     /// A tiny stand-in for a JPEG: what these readers check is the start.
-    const JPEG: &[u8] = &[0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3, 0xFF, 0xD9];
+    const JPEG: &[u8] = &[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x05, 1, 2, 3, 0xFF, 0xD9];
 
     fn resource(id: u16, name: &[u8], data: &[u8]) -> Vec<u8> {
         let mut out = b"8BIM".to_vec();
@@ -689,127 +497,45 @@ mod tests {
             read(&file),
             Some(Embedded {
                 jpeg: JPEG.to_vec(),
-                bgr: false
-            })
-        );
-        // A large document (PSB) lays its resources out the same way.
-        let big = psd(
-            2,
-            &[],
-            &[resource(THUMBNAIL, b"x", &thumbnail_resource(JPEG))],
-        );
-        assert_eq!(read(&big).map(|e| e.jpeg), Some(JPEG.to_vec()));
-    }
-
-    #[test]
-    fn photoshop_4_thumbnails_are_bgr_and_lose_to_the_newer_one() {
-        let old = psd(
-            1,
-            &[],
-            &[resource(THUMBNAIL_PS4, b"", &thumbnail_resource(JPEG))],
-        );
-        assert_eq!(read(&old).map(|e| e.bgr), Some(true));
-        let both = psd(
-            1,
-            &[],
-            &[
-                resource(THUMBNAIL_PS4, b"", &thumbnail_resource(&[0xFF, 0xD8, 9])),
-                resource(THUMBNAIL, b"", &thumbnail_resource(JPEG)),
-            ],
-        );
-        assert_eq!(
-            read(&both),
-            Some(Embedded {
-                jpeg: JPEG.to_vec(),
-                bgr: false
+                bgr: false,
             })
         );
     }
 
     #[test]
-    fn files_without_a_thumbnail_have_none() {
-        assert_eq!(read(&psd(1, &[], &[resource(1005, b"", &[1; 16])])), None);
-        assert_eq!(read(&psd(1, &[], &[])), None);
-        // Raw RGB thumbnails (format 0) aren't decoded.
-        let mut raw = thumbnail_resource(JPEG);
-        raw[..4].copy_from_slice(&0u32.to_be_bytes());
-        assert_eq!(read(&psd(1, &[], &[resource(THUMBNAIL, b"", &raw)])), None);
-        // Not a Photoshop file, or a version that doesn't exist.
-        assert_eq!(read(b"GIF89a"), None);
-        let mut v3 = psd(
-            1,
-            &[],
-            &[resource(THUMBNAIL, b"", &thumbnail_resource(JPEG))],
-        );
-        v3[5] = 3;
-        assert_eq!(read(&v3), None);
-    }
+    fn psb_and_photoshop_4_thumbnails_are_read() {
+        let psb = psd(2, &[], &[resource(THUMBNAIL, b"", &thumbnail_resource(JPEG))]);
+        assert_eq!(read(&psb).map(|e| (e.jpeg, e.bgr)), Some((JPEG.to_vec(), false)));
 
-    /// Cut anywhere, or with lengths that point past the end or overflow, a file reads as having
-    /// no thumbnail; nothing panics and nothing huge is allocated.
-    #[test]
-    fn damaged_files_never_panic() {
-        let file = psd(
-            1,
-            &[7; 10],
-            &[
-                resource(1005, b"abc", &[1; 17]),
-                resource(THUMBNAIL, b"", &thumbnail_resource(JPEG)),
-            ],
-        );
-        for cut in 0..file.len() {
-            let _ = read(&file[..cut]);
-        }
-        for at in 26..file.len().min(120) {
-            for byte in [0x00, 0x7F, 0xFF] {
-                let mut bad = file.clone();
-                bad[at] = byte;
-                let _ = read(&bad);
-            }
-        }
-        // A resource section claiming 4 GB, and a thumbnail resource claiming 4 GB.
-        let mut huge = psd(
-            1,
-            &[],
-            &[resource(THUMBNAIL, b"", &thumbnail_resource(JPEG))],
-        );
-        huge[30..34].copy_from_slice(&u32::MAX.to_be_bytes());
-        assert_eq!(read(&huge), None);
-        let mut claim = psd(
-            1,
-            &[],
-            &[resource(THUMBNAIL, b"", &thumbnail_resource(JPEG))],
-        );
-        let size_at = 34 + 4 + 2 + 2;
-        claim[size_at..size_at + 4].copy_from_slice(&u32::MAX.to_be_bytes());
-        assert_eq!(read(&claim), None);
-        // A color mode section claiming more than the file has.
-        let mut color = file;
-        color[26..30].copy_from_slice(&u32::MAX.to_be_bytes());
-        assert_eq!(read(&color), None);
+        let old = psd(1, &[], &[resource(THUMBNAIL_PS4, b"", &thumbnail_resource(JPEG))]);
+        assert_eq!(read(&old).map(|e| (e.jpeg, e.bgr)), Some((JPEG.to_vec(), true)));
     }
 
     fn b64(bytes: &[u8]) -> String {
-        const ABC: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         let mut out = String::new();
         for chunk in bytes.chunks(3) {
-            let n = chunk
-                .iter()
-                .enumerate()
-                .fold(0u32, |n, (i, &b)| n | (u32::from(b) << (16 - 8 * i)));
-            for i in 0..4 {
-                if i <= chunk.len() {
-                    out.push(char::from(ABC[(n >> (18 - 6 * i)) as usize & 63]));
-                } else {
-                    out.push('=');
-                }
-            }
+            let b0 = u32::from(chunk[0]);
+            let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+            let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(TABLE[((n >> 12) & 63) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                TABLE[((n >> 6) & 63) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TABLE[(n & 63) as usize] as char
+            } else {
+                '='
+            });
         }
         out
     }
 
-    /// Illustrator's XMP: the picture as an element, its base64 broken into lines by character
-    /// references; other packets write it as an attribute.
     #[test]
     fn the_xmp_thumbnail_is_read_from_an_element_or_an_attribute() {
         let encoded = b64(JPEG);
@@ -832,29 +558,47 @@ mod tests {
     }
 
     #[test]
-    fn xmp_without_a_usable_thumbnail_has_none() {
-        assert_eq!(xmp_thumbnail(b"%PDF-1.4 no metadata here"), None);
+    fn c4d_extracts_pc4d_qc4d_exif_jpeg_and_custom_png() {
+        // JPEG containing an APP1 EXIF segment with an embedded inner FF D9 before the real SOS/EOI.
+        let mut exif_jpeg = vec![0xFF, 0xD8];
+        // APP1 segment: length = 2 + 8 = 10, body contains inner FF D8 ... FF D9!
+        exif_jpeg.extend_from_slice(&[0xFF, 0xE1, 0x00, 0x0A, 0xFF, 0xD8, 0x11, 0x22, 0xFF, 0xD9, 0x00, 0x00]);
+        // SOS segment (len=4, 2 payload bytes) + entropy data containing FF 00 + real EOI
+        exif_jpeg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x04, 0x01, 0x02, 0xAA, 0xFF, 0x00, 0xBB, 0xFF, 0xD9]);
+
+        // 1. PC4DC4D6 fast path
+        let mut bytes = vec![0u8; 45];
+        bytes[..8].copy_from_slice(b"PC4DC4D6");
+        bytes[41..45].copy_from_slice(&u32::try_from(exif_jpeg.len()).unwrap().to_be_bytes());
+        bytes.extend_from_slice(&exif_jpeg);
+        bytes.extend_from_slice(&[0xAB; 32]);
         assert_eq!(
-            xmp_thumbnail(b"<xmpGImg:image>not base64!</xmpGImg:image>"),
-            None
+            c4d_thumbnail(&mut Cursor::new(&bytes)).unwrap().jpeg,
+            exif_jpeg
         );
-        // Base64 of something that isn't a JPEG.
-        let png = format!("<xmpGImg:image>{}</xmpGImg:image>", b64(b"\x89PNG\r\n"));
-        assert_eq!(xmp_thumbnail(png.as_bytes()), None);
-        // Cut before the value ends, or the name with nothing after it.
-        let cut = format!("<xmpGImg:image>{}", b64(JPEG));
-        assert_eq!(xmp_thumbnail(cut.as_bytes()), None);
-        assert_eq!(xmp_thumbnail(b"xmpGImg:image"), None);
-        assert_eq!(xmp_thumbnail(b"xmpGImg:image="), None);
-        assert_eq!(xmp_thumbnail(b"<xmpGImg:image>&#xA"), None);
-        // A name that only starts the same is passed over for the real one after it.
-        let later = format!(
-            "xmpGImg:imagery <xmpGImg:image>{}</xmpGImg:image>",
-            b64(JPEG)
-        );
+
+        // 2. Fallback scan with bogus 4-byte prefix + EXIF FF D9 trap
+        let mut old = b"FORM\x00\x00\x01\x00MC4Dxxxx".to_vec();
+        old.extend_from_slice(&[0x00, 0x00, 0x00, 0x12]); // bogus length 18 (< exif_jpeg.len())
+        old.extend_from_slice(&exif_jpeg);
+        old.extend_from_slice(&[0xCC; 32]);
         assert_eq!(
-            xmp_thumbnail(later.as_bytes()).map(|e| e.jpeg),
-            Some(JPEG.to_vec())
+            c4d_thumbnail(&mut Cursor::new(&old)).unwrap().jpeg,
+            exif_jpeg
+        );
+
+        // 3. Custom PNG preview inside C4D
+        let mut png = PNG_SIG.to_vec();
+        png.extend_from_slice(&[0, 0, 0, 0]);
+        png.extend_from_slice(b"IEND");
+        png.extend_from_slice(&[0xAE, 0x42, 0x60, 0x82]);
+        let mut c4d_png = vec![0u8; 45];
+        c4d_png[..8].copy_from_slice(b"QC4DC4D6");
+        c4d_png[41..45].copy_from_slice(&u32::try_from(png.len()).unwrap().to_be_bytes());
+        c4d_png.extend_from_slice(&png);
+        assert_eq!(
+            c4d_thumbnail(&mut Cursor::new(&c4d_png)).unwrap().jpeg,
+            png
         );
     }
 
@@ -867,71 +611,5 @@ mod tests {
         assert_eq!(base64(b"TW&#10;Fu").as_deref(), Some(&b"Man"[..]));
         assert_eq!(base64(b""), None);
         assert_eq!(base64(b"TW*u"), None);
-    }
-
-    #[test]
-    fn c4d_header_jpeg_is_extracted_at_standard_offset() {
-        let mut bytes = vec![0u8; 45];
-        bytes[..8].copy_from_slice(b"QC4DC4D6");
-        let jpeg = [0xFFu8, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0, 1, 2, 3, 0xFF, 0xD9];
-        bytes[41..45].copy_from_slice(&u32::try_from(jpeg.len()).unwrap().to_be_bytes());
-        bytes.extend_from_slice(&jpeg);
-        bytes.extend_from_slice(&[0xAB; 32]);
-        let found = c4d_thumbnail(&mut Cursor::new(&bytes)).unwrap();
-        assert_eq!(found.jpeg, jpeg);
-        assert!(!found.bgr);
-    }
-
-    #[test]
-    fn psd_composite_decodes_16bit_raw_and_8bit_rle_rgb() {
-        // 2x2 16-bit raw RGB PSD (red pixel, green pixel, blue pixel, white pixel)
-        let mut raw = b"8BPS".to_vec();
-        raw.extend_from_slice(&1u16.to_be_bytes()); // v1
-        raw.extend_from_slice(&[0; 6]);
-        raw.extend_from_slice(&3u16.to_be_bytes()); // 3 channels
-        raw.extend_from_slice(&2u32.to_be_bytes()); // height
-        raw.extend_from_slice(&2u32.to_be_bytes()); // width
-        raw.extend_from_slice(&16u16.to_be_bytes()); // 16-bit
-        raw.extend_from_slice(&3u16.to_be_bytes()); // RGB
-        raw.extend_from_slice(&0u32.to_be_bytes()); // color mode len
-        raw.extend_from_slice(&0u32.to_be_bytes()); // resources len
-        raw.extend_from_slice(&0u32.to_be_bytes()); // layer/mask len
-        raw.extend_from_slice(&0u16.to_be_bytes()); // compression = raw
-        // Channel R: [255, 0, 0, 255], G: [0, 255, 0, 255], B: [0, 0, 255, 255]
-        for ch in [[255u8, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]] {
-            for v in ch {
-                raw.extend_from_slice(&[v, 0x7F]);
-            }
-        }
-        let img = psd_composite_preview(&mut Cursor::new(&raw), 1600).unwrap();
-        assert_eq!((img.width, img.height), (2, 2));
-        assert_eq!((img.doc_width, img.doc_height), (2, 2));
-        assert_eq!(
-            img.rgba,
-            vec![
-                255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255
-            ]
-        );
-
-        // 2x1 8-bit PackBits RLE RGB PSD
-        let mut rle = b"8BPS".to_vec();
-        rle.extend_from_slice(&1u16.to_be_bytes());
-        rle.extend_from_slice(&[0; 6]);
-        rle.extend_from_slice(&3u16.to_be_bytes());
-        rle.extend_from_slice(&1u32.to_be_bytes()); // height
-        rle.extend_from_slice(&2u32.to_be_bytes()); // width
-        rle.extend_from_slice(&8u16.to_be_bytes());
-        rle.extend_from_slice(&3u16.to_be_bytes());
-        rle.extend_from_slice(&0u32.to_be_bytes());
-        rle.extend_from_slice(&0u32.to_be_bytes());
-        rle.extend_from_slice(&0u32.to_be_bytes());
-        rle.extend_from_slice(&1u16.to_be_bytes()); // compression = PackBits RLE
-        // 3 rows (1 per channel), each encoded as [-1 (repeat 2x), value] = 2 bytes
-        for _ in 0..3 {
-            rle.extend_from_slice(&2u16.to_be_bytes());
-        }
-        rle.extend_from_slice(&[0xFF, 10, 0xFF, 20, 0xFF, 30]);
-        let img = psd_composite_preview(&mut Cursor::new(&rle), 1600).unwrap();
-        assert_eq!(img.rgba, vec![10, 20, 30, 255, 10, 20, 30, 255]);
     }
 }

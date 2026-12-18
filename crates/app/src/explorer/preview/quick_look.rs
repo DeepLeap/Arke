@@ -928,6 +928,10 @@ impl PreviewPane {
                 );
             }
             PreviewBody::Markdown(text, images) => {
+                let stage_w = (look_stage(self.props.screen.0).width - theme::s_24() * 2.)
+                    .max(px(120.));
+                let sheet_w = (theme::read_w() * zoom).min(stage_w);
+                let pic_cap = (sheet_w - theme::s_32() * 2.).max(px(40.));
                 let page = div()
                     .id("preview-markdown")
                     .size_full()
@@ -951,7 +955,7 @@ impl PreviewPane {
                                 images,
                                 true,
                                 zoom,
-                                Some((theme::read_w() * zoom - theme::s_32() * 2.).max(px(120.))),
+                                Some(pic_cap),
                                 select,
                             )),
                     )
@@ -1290,7 +1294,12 @@ pub(super) fn look_backdrop(preview: &Preview) -> gpui::Rgba {
         | PreviewBody::Slides(_)
         | PreviewBody::Markdown(..)
         | PreviewBody::Document(_) => theme::stage(),
-        PreviewBody::Loading(_) if media_loading(&preview.path, &preview.entry) => theme::stage(),
+        PreviewBody::Loading(_)
+            if media_loading(&preview.path, &preview.entry)
+                || arke_core::filetype::is_aep_extension(preview.entry.extension()) =>
+        {
+            theme::stage()
+        }
         PreviewBody::Text { .. } => theme::surface(),
         _ => theme::overlay(),
     }

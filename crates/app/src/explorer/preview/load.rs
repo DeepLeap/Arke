@@ -529,16 +529,20 @@ fn unseen_size(
 }
 
 /// Whether an image preview's size is the file's own, to show as its dimensions: not for the
-/// picture that stands for a video, an audio file or a design file, nor for a drawing (SVG), which
-/// has no pixel size of its own, nor for one only Windows decodes, whose picture is the size of
-/// the preview (JPEG XL's is given the file's, [`shell_picture`]).
+/// picture that stands for a video, an audio file or a design file (other than Photoshop, which
+/// reports the document's true header dimensions), nor for a drawing (SVG), which has no pixel
+/// size of its own, nor for one only Windows decodes, whose picture is the size of the preview
+/// (JPEG XL's is given the file's, [`shell_picture`]).
 pub(super) fn shows_pixel_size(path: &Path, entry: &Entry) -> bool {
     let ext = entry.extension();
     !matches!(known_kind(path, entry), FileKind::Video | FileKind::Audio)
         && ext != "svg"
         && (!arke_core::filetype::is_shell_image_extension(ext)
             || arke_core::filetype::is_jxl_extension(ext))
-        && arke_core::filetype::design_file(ext).is_none()
+        && matches!(
+            arke_core::filetype::design_file(ext),
+            None | Some(arke_core::filetype::DesignFile::Photoshop)
+        )
         && !arke_core::filetype::can_handler_thumbnail(entry)
         && !arke_core::filetype::is_aep_extension(ext)
 }
@@ -726,17 +730,18 @@ pub(super) fn load(
     if entry.extension() == "gz" {
         return load_gzip(fs, shell, path, entry);
     }
-    // A design file (PSD/PSB, AI, C4D, EPUB): prefer crisp full-resolution previews where
+    // A design file (PSD/PSB, AI, C4D, Blender, EPUB): prefer crisp full-resolution previews where
     // available (PDF artboards for PDF-compatible AI, flattened composite for PSD/PSB, embedded
-    // viewport JPEG for C4D) and fall back to embedded thumbnails or Windows thumbnail providers.
+    // viewport thumbnail for C4D/Blender) and fall back to embedded thumbnails or registered
+    // Windows thumbnail providers.
     if let Some(design) = arke_core::filetype::design_file(entry.extension())
         .filter(|_| arke_core::filetype::can_design_thumbnail(entry))
         .filter(|_| !off_disk(path))
     {
-        return load_design(fs, shell, path, design, pdf_target);
+        return load_design(fs, shell, path, entry.extension(), design, pdf_target);
     }
-    // An After Effects project (`.aep` / `.aet`): show an embedded/system thumbnail if present,
-    // otherwise parse the binary RIFX project tree to show compositions and linked media previews.
+    // An After Effects project (`.aep` / `.aet` / `.aepx`): parse the project tree to show
+    // compositions, versions, and a local linked-media preview (or embedded/registered thumbnail).
     if arke_core::filetype::is_aep_extension(entry.extension())
         && entry.size > 0
         && !entry.is_cloud_placeholder()
@@ -814,7 +819,7 @@ pub(super) fn load(
         }
         _ if arke_core::filetype::can_handler_thumbnail(entry)
             && !off_disk(path)
-            && crate::platform::sys::has_thumbnail_handler(entry.extension()) =>
+            && crate::media::has_thumbnail_handler_sync(entry.extension()) =>
         {
             shell
                 .video_thumbnail(path, IMAGE_SIDE)
@@ -826,15 +831,21 @@ pub(super) fn load(
     }
 }
 
-/// Previews a design/engineering document (PSD/PSB, AI, C4D, EPUB).
+/// Previews a design/engineering document (PSD/PSB, AI, C4D, Blender, EPUB).
 fn load_design(
     fs: &dyn Fs,
     shell: &dyn Shell,
     path: &Path,
+    ext: &str,
     design: arke_core::filetype::DesignFile,
     pdf_target: (u32, u32),
 ) -> PreviewData {
     use arke_core::filetype::DesignFile;
+    let shell_fallback = || {
+        crate::media::has_thumbnail_handler_sync(ext)
+            .then(|| shell.video_thumbnail(path, IMAGE_SIDE).ok().flatten())
+            .flatten()
+    };
     match design {
         DesignFile::Illustrator => {
             if fs
@@ -847,84 +858,131 @@ fn load_design(
                 }
             }
             arke_core::thumbs::design_thumbnail(fs, path, design, IMAGE_SIDE)
-                .or_else(|| shell.video_thumbnail(path, IMAGE_SIDE).ok().flatten())
+                .or_else(shell_fallback)
                 .map_or(PreviewData::Nothing, picture_data)
         }
         DesignFile::Photoshop => {
-            if let Some(photo) = arke_core::thumbs::psd_preview(fs, path, IMAGE_SIDE) {
+            if let Some(photo) = arke_core::thumbs::psd_preview_or_thumb(fs, path, IMAGE_SIDE) {
                 return photo_data(photo);
             }
+            shell_fallback().map_or(PreviewData::Nothing, picture_data)
+        }
+        DesignFile::Cinema4D | DesignFile::Blender => {
             arke_core::thumbs::design_thumbnail(fs, path, design, IMAGE_SIDE)
-                .or_else(|| shell.video_thumbnail(path, IMAGE_SIDE).ok().flatten())
+                .or_else(shell_fallback)
                 .map_or(PreviewData::Nothing, picture_data)
         }
-        DesignFile::Cinema4D => arke_core::thumbs::design_thumbnail(fs, path, design, IMAGE_SIDE)
-            .or_else(|| shell.video_thumbnail(path, IMAGE_SIDE).ok().flatten())
-            .map_or(PreviewData::Nothing, picture_data),
         DesignFile::Epub => arke_core::thumbs::design_thumbnail(fs, path, design, IMAGE_SIDE)
             .map_or(PreviewData::Nothing, picture_data),
     }
 }
 
-/// Previews an After Effects binary project (`.aep` / `.aet`): uses an embedded or shell-provided
-/// thumbnail if one exists, otherwise renders a structured project overview with compositions and
-/// up to two local linked-footage reference thumbnails.
+/// Previews an After Effects project (`.aep` / `.aet` / `.aepx`): parses the project tree into a
+/// structured overview with compositions, version, and up to one visual reference thumbnail
+/// (from embedded XMP, a registered shell handler, or local/relocated linked footage).
+#[expect(
+    clippy::too_many_lines,
+    reason = "formats localized project summary, comps, cover reference, and footage list"
+)]
 fn load_aep(fs: &dyn Fs, shell: &dyn Shell, path: &Path, entry: &Entry) -> PreviewData {
     use std::fmt::Write as _;
 
-    if let Some(pic) = shell.video_thumbnail(path, IMAGE_SIDE).ok().flatten() {
-        return picture_data(pic);
-    }
-    if let Ok(head) = fs.read_head(path, arke_core::thumbs::DESIGN_HEAD)
-        && let Some(embedded) = arke_core::design::xmp_thumbnail(&head)
-        && let Ok(thumb) = arke_core::thumbs::decode_thumbnail(&embedded.jpeg, IMAGE_SIDE)
-    {
-        return picture_data(thumb);
-    }
+    let ext = entry.extension();
+    let shell_thumb = |side: u32| {
+        crate::media::has_thumbnail_handler_sync(ext)
+            .then(|| shell.video_thumbnail(path, side).ok().flatten())
+            .flatten()
+    };
+
     if entry.size > arke_core::aep::MAX_AEP_BYTES {
-        return PreviewData::Nothing;
+        return fs
+            .read_head(path, arke_core::thumbs::DESIGN_HEAD)
+            .ok()
+            .and_then(|head| arke_core::design::xmp_thumbnail(&head))
+            .and_then(|emb| arke_core::thumbs::decode_thumbnail(&emb.jpeg, IMAGE_SIDE).ok())
+            .or_else(|| shell_thumb(IMAGE_SIDE))
+            .map_or(PreviewData::Nothing, picture_data);
     }
     let Ok(bytes) = fs.read(path, arke_core::aep::MAX_AEP_BYTES) else {
         return PreviewData::Nothing;
     };
-    let Some(summary) = arke_core::aep::parse_aep(&bytes) else {
-        return PreviewData::Nothing;
+    let head_len = bytes.len().min(arke_core::thumbs::DESIGN_HEAD as usize);
+    let embedded_thumb = |side: u32| {
+        arke_core::design::xmp_thumbnail(&bytes[..head_len])
+            .and_then(|emb| arke_core::thumbs::decode_thumbnail(&emb.jpeg, side).ok())
+            .or_else(|| shell_thumb(side))
+    };
+
+    let Some(summary) = arke_core::aep::parse_project(&bytes) else {
+        return embedded_thumb(IMAGE_SIDE).map_or(PreviewData::Nothing, picture_data);
     };
 
     let mut images = Vec::new();
-    let mut ref_label = None;
-    for raw_path in &summary.footage_paths {
-        if let Some((label, img)) = load_aep_reference_image(fs, shell, Path::new(raw_path)) {
-            ref_label = Some(label);
-            images.push(("aep-ref-0".to_owned(), img));
-            break;
+    let mut ref_label: Option<String> = None;
+    let mut from_footage = false;
+
+    if let Some(thumb) = embedded_thumb(MD_IMAGE_SIDE)
+        && let Some(image) = crate::media::to_render_image(thumb.clone())
+    {
+        ref_label = Some(entry.name.to_string());
+        images.push((
+            "aep-ref-0".to_owned(),
+            MdImage {
+                image,
+                width: thumb.width,
+                height: thumb.height,
+            },
+        ));
+    } else {
+        let mut probe_cache = AepProbeCache::default();
+        for fref in &summary.footage_refs {
+            if let Some((label, img)) =
+                resolve_aep_reference_image(fs, shell, path, fref, &mut probe_cache)
+            {
+                ref_label = Some(label);
+                from_footage = true;
+                images.push(("aep-ref-0".to_owned(), img));
+                break;
+            }
         }
     }
 
     let mut md = String::new();
     if let Some(label) = &ref_label {
-        let _ = writeln!(md, "![{label}](aep-ref-0)\n");
+        let alt = escape_md_alt(label);
+        let _ = writeln!(md, "![{alt}](aep-ref-0)\n");
     }
-    let _ = write!(
-        md,
-        "**AE 工程** · {} 合成 · {} 素材",
-        summary.comps.len(),
-        summary.footage_count
+    let summary_line = t!(
+        "preview.aep_summary",
+        comps = summary.comps.len(),
+        footage = summary.footage_count
     );
+    let _ = write!(md, "{summary_line}");
+    if let Some(ver) = &summary.ae_version {
+        let _ = write!(md, " · AE {}", escape_md_inline(ver));
+    }
     if let Some(ocio) = &summary.ocio_config {
-        let _ = write!(md, " · `{ocio}`");
+        let _ = write!(md, " · {}", md_code_span(ocio));
     }
     md.push_str("\n\n");
 
     if !summary.comps.is_empty() {
         let mut comps = summary.comps.clone();
-        comps.sort_by(|a, b| b.layers.cmp(&a.layers));
+        comps.sort_by_key(|a| std::cmp::Reverse(a.layers));
+        let untitled = t!("preview.aep_untitled_comp");
+        let unknown_size = t!("preview.aep_unknown_size");
         for comp in comps.iter().take(30) {
+            let name = if comp.name.is_empty() {
+                escape_md_inline(&untitled)
+            } else {
+                escape_md_inline(&comp.name)
+            };
             let dims = if comp.width > 0 && comp.height > 0 {
                 format!("{}×{}", comp.width, comp.height)
             } else {
-                "未知尺寸".to_owned()
+                unknown_size.to_string()
             };
+            let layers = t!("preview.aep_layers", n = comp.layers);
             let fps = if comp.fps > 0.0 {
                 if (comp.fps - comp.fps.round()).abs() < 0.01 {
                     format!("{}fps", comp.fps.round() as u32)
@@ -935,32 +993,32 @@ fn load_aep(fs: &dyn Fs, shell: &dyn Shell, path: &Path, entry: &Entry) -> Previ
                 String::new()
             };
             if fps.is_empty() {
-                let _ = writeln!(md, "- **{}** · {} · {}层", comp.name, dims, comp.layers);
+                let _ = writeln!(md, "- **{name}** · {dims} · {layers}");
             } else {
-                let _ = writeln!(
-                    md,
-                    "- **{}** · {} · {} · {}层",
-                    comp.name, dims, fps, comp.layers
-                );
+                let _ = writeln!(md, "- **{name}** · {dims} · {fps} · {layers}");
             }
         }
         if comps.len() > 30 {
-            let _ = writeln!(md, "- … 另有 {} 个合成", comps.len() - 30);
+            let more = t!("preview.aep_more_comps", n = comps.len() - 30);
+            let _ = writeln!(md, "- … {more}");
         }
         md.push('\n');
     }
 
-    if let Some(label) = &ref_label {
-        let _ = writeln!(md, "> 顶部参考图取自关联素材 `{label}`（AE 工程本身不内嵌画面帧）。\n");
+    if from_footage && let Some(label) = &ref_label {
+        let note = t!("preview.aep_ref_note", name = md_code_span(label));
+        let _ = writeln!(md, "> {note}\n");
     }
 
-    if !summary.footage_paths.is_empty() {
-        md.push_str("### 关联素材\n\n");
-        for fp in summary.footage_paths.iter().take(20) {
-            let _ = writeln!(md, "- `{fp}`");
+    if !summary.footage_refs.is_empty() {
+        let heading = t!("preview.aep_footage_heading");
+        let _ = writeln!(md, "### {heading}\n");
+        for fref in summary.footage_refs.iter().take(20) {
+            let _ = writeln!(md, "- {}", md_code_span(&fref.fullpath));
         }
-        if summary.footage_paths.len() > 20 {
-            let _ = writeln!(md, "- … 另有 {} 条素材路径", summary.footage_paths.len() - 20);
+        if summary.footage_refs.len() > 20 {
+            let more = t!("preview.aep_more_footage", n = summary.footage_refs.len() - 20);
+            let _ = writeln!(md, "- … {more}");
         }
     }
 
@@ -969,20 +1027,158 @@ fn load_aep(fs: &dyn Fs, shell: &dyn Shell, path: &Path, entry: &Entry) -> Previ
     PreviewData::RichMarkdown { doc, images }
 }
 
-/// Resolves one local linked footage path (or first frame inside a linked sequence directory) from
-/// an After Effects project into a preview thumbnail.
+/// Negative-result cache while probing linked AE footage paths so offline drives and missing
+/// folders are never polled repeatedly across dozens of footage references.
+#[derive(Default)]
+struct AepProbeCache {
+    dead_roots: std::collections::HashSet<PathBuf>,
+    live_roots: std::collections::HashSet<PathBuf>,
+    dead_parents: std::collections::HashSet<PathBuf>,
+}
+
+/// Returns the root prefix/mount of `path` (e.g. `D:\` on Windows or `/` on Unix).
+fn path_root(path: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    let mut root = PathBuf::new();
+    let mut has_root = false;
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => {
+                root.push(p.as_os_str());
+                has_root = true;
+            }
+            Component::RootDir => {
+                root.push(comp.as_os_str());
+                has_root = true;
+            }
+            _ => break,
+        }
+    }
+    has_root.then_some(root)
+}
+
+/// Builds candidate paths relocated relative to `aep_path` using the `alas` relative ascend counts
+/// (`ascendcount_base` / `ascendcount_target`), so projects copied across drives or machines still
+/// find their sibling footage folders without hitting offline drive letters.
+fn relocate_aep_footage(
+    aep_path: &Path,
+    fref: &arke_core::aep::AepFootageRef,
+) -> Vec<PathBuf> {
+    let Some(aep_dir) = aep_path.parent() else {
+        return Vec::new();
+    };
+    let parts: Vec<&str> = fref
+        .fullpath
+        .split(['\\', '/'])
+        .filter(|seg| !seg.is_empty() && !seg.ends_with(':'))
+        .collect();
+    if parts.is_empty() {
+        return Vec::new();
+    }
+    let ascend = usize::try_from(fref.ascendcount_base).unwrap_or(usize::MAX);
+    if ascend > 12 {
+        return Vec::new();
+    }
+    let mut base = aep_dir;
+    for _ in 0..ascend {
+        let Some(parent) = base.parent() else {
+            return Vec::new();
+        };
+        base = parent;
+    }
+
+    let mut out = Vec::with_capacity(2);
+    let target_depth = usize::try_from(fref.ascendcount_target).unwrap_or(0);
+    let mut push_tail = |tail_len: usize| {
+        if tail_len == 0 || tail_len > parts.len() {
+            return;
+        }
+        let mut p = base.to_path_buf();
+        for seg in &parts[parts.len() - tail_len..] {
+            p.push(seg);
+        }
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    };
+    if target_depth == 0 {
+        push_tail(1);
+    } else {
+        if !fref.target_is_folder {
+            push_tail(target_depth.saturating_add(1));
+        }
+        push_tail(target_depth);
+    }
+    out
+}
+
+/// Resolves one AE footage reference into a preview thumbnail, preferring paths relocated relative
+/// to `aep_path` before probing the original saved `fullpath`.
+fn resolve_aep_reference_image(
+    fs: &dyn Fs,
+    shell: &dyn Shell,
+    aep_path: &Path,
+    fref: &arke_core::aep::AepFootageRef,
+    cache: &mut AepProbeCache,
+) -> Option<(String, MdImage)> {
+    let aep_root = path_root(aep_path);
+    if let Some(root) = &aep_root {
+        cache.live_roots.insert(root.clone());
+    }
+    let relocated = relocate_aep_footage(aep_path, fref);
+    for cand in &relocated {
+        if let Some(found) = load_aep_reference_image(fs, shell, cand, cache) {
+            return Some(found);
+        }
+    }
+    let original = Path::new(&fref.fullpath);
+    if relocated.iter().any(|p| p == original) {
+        return None;
+    }
+    load_aep_reference_image(fs, shell, original, cache)
+}
+
+/// Resolves one local linked footage path (or middle beauty frame inside a linked sequence
+/// directory) from an After Effects project into a preview thumbnail using `Fs`.
 fn load_aep_reference_image(
     fs: &dyn Fs,
     shell: &dyn Shell,
     candidate: &Path,
+    cache: &mut AepProbeCache,
 ) -> Option<(String, MdImage)> {
     if arke_core::fs::is_network_path(candidate) || off_disk(candidate) {
         return None;
     }
-    let meta = std::fs::metadata(candidate).ok()?;
-    let target = if meta.is_dir() {
-        find_first_visual_in_dir(candidate)?
-    } else if meta.is_file() {
+    if let Some(root) = path_root(candidate) {
+        if cache.dead_roots.contains(&root) {
+            return None;
+        }
+        if !cache.live_roots.contains(&root) {
+            if fs.stat(&root).is_ok() {
+                cache.live_roots.insert(root);
+            } else {
+                cache.dead_roots.insert(root);
+                return None;
+            }
+        }
+    }
+    if let Some(parent) = candidate.parent()
+        && cache.dead_parents.contains(parent)
+    {
+        return None;
+    }
+    let Ok(entry) = fs.stat(candidate) else {
+        if let Some(parent) = candidate.parent()
+            && !cache.dead_parents.contains(parent)
+            && fs.stat(parent).is_err()
+        {
+            cache.dead_parents.insert(parent.to_path_buf());
+        }
+        return None;
+    };
+    let target = if entry.is_dir_like() {
+        find_first_visual_in_dir(fs, candidate)?
+    } else if entry.kind == arke_core::EntryKind::File {
         candidate.to_path_buf()
     } else {
         return None;
@@ -992,7 +1188,8 @@ fn load_aep_reference_image(
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase)?;
     let thumb = match ext.as_str() {
-        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "tif" | "tiff" | "gif" => {
+        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "tif" | "tiff" | "gif" | "tga" | "hdr"
+        | "exr" => {
             let bytes = fs
                 .read(&target, arke_core::filetype::MAX_THUMBNAIL_SOURCE)
                 .ok()?;
@@ -1000,20 +1197,18 @@ fn load_aep_reference_image(
                 .ok()
                 .map(|photo| photo.image)?
         }
-        "psd" | "psb" => arke_core::thumbs::psd_preview(fs, &target, MD_IMAGE_SIDE)
-            .map(|p| p.image)
-            .or_else(|| {
-                arke_core::thumbs::design_thumbnail(
-                    fs,
-                    &target,
-                    arke_core::filetype::DesignFile::Photoshop,
-                    MD_IMAGE_SIDE,
-                )
-            })?,
+        "psd" | "psb" => arke_core::thumbs::psd_preview_or_thumb(fs, &target, MD_IMAGE_SIDE)
+            .map(|p| p.image)?,
         "c4d" => arke_core::thumbs::design_thumbnail(
             fs,
             &target,
             arke_core::filetype::DesignFile::Cinema4D,
+            MD_IMAGE_SIDE,
+        )?,
+        "blend" => arke_core::thumbs::design_thumbnail(
+            fs,
+            &target,
+            arke_core::filetype::DesignFile::Blender,
             MD_IMAGE_SIDE,
         )?,
         "mp4" | "mov" | "mkv" | "avi" | "webm" => {
@@ -1023,10 +1218,11 @@ fn load_aep_reference_image(
     };
     let (width, height) = (thumb.width, thumb.height);
     let image = crate::media::to_render_image(thumb)?;
+    let fallback = t!("preview.aep_ref_fallback");
     let label = target
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or("关联素材")
+        .unwrap_or(&fallback)
         .to_owned();
     Some((
         label,
@@ -1038,48 +1234,117 @@ fn load_aep_reference_image(
     ))
 }
 
-fn find_first_visual_in_dir(dir: &Path) -> Option<PathBuf> {
-    let entries = std::fs::read_dir(dir).ok()?;
-    let mut matches: Vec<(bool, u64, PathBuf)> = entries
+/// Picks a representative visual frame from a linked image-sequence directory via `Fs`, preferring
+/// beauty renders over auxiliary passes (shadow/mask/matte/depth/crypto/object/material).
+fn find_first_visual_in_dir(fs: &dyn Fs, dir: &Path) -> Option<PathBuf> {
+    let entries = fs.read_dir(dir).ok()?;
+    let matches: Vec<(bool, PathBuf)> = entries
         .take(96)
         .filter_map(Result::ok)
+        .filter(|e| e.kind == arke_core::EntryKind::File && !e.is_cloud_placeholder())
         .filter_map(|e| {
-            let p = e.path();
-            let ext = p.extension()?.to_str()?.to_ascii_lowercase();
+            let ext = e.extension();
             if !matches!(
-                ext.as_str(),
-                "png" | "jpg" | "jpeg" | "webp" | "bmp" | "tif" | "tiff"
+                ext,
+                "png" | "jpg" | "jpeg" | "webp" | "bmp" | "tif" | "tiff" | "tga" | "hdr" | "exr"
             ) {
                 return None;
             }
+            let p = dir.join(&*e.name);
             let stem = p
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or_default()
                 .to_ascii_lowercase();
+            // Unicode escapes avoid literal CJK in source (`ui_text_comes_from_locales`).
             let is_aux_pass = [
-                "shadow", "mask", "matte", "alpha", "depth", "crypto", "puzzle", "对象", "材质",
+                "shadow",
+                "mask",
+                "matte",
+                "alpha",
+                "depth",
+                "crypto",
+                "puzzle",
+                "\u{5bf9}\u{8c61}",
+                "\u{6750}\u{8d28}",
             ]
             .iter()
             .any(|kw| stem.contains(kw));
-            let size = e.metadata().ok().map_or(0, |m| m.len());
-            Some((is_aux_pass, size, p))
+            Some((is_aux_pass, p))
         })
         .collect();
-    // Prefer beauty renders over utility passes (shadow/mask/object-buffer), then pick middle frame.
     let beauty: Vec<PathBuf> = matches
         .iter()
-        .filter(|(aux, _, _)| !*aux)
-        .map(|(_, _, p)| p.clone())
+        .filter(|(aux, _)| !*aux)
+        .map(|(_, p)| p.clone())
         .collect();
     let mut pool = if beauty.is_empty() {
-        matches.drain(..).map(|(_, _, p)| p).collect::<Vec<_>>()
+        matches.into_iter().map(|(_, p)| p).collect::<Vec<_>>()
     } else {
         beauty
     };
     pool.sort();
     let mid = pool.len() / 2;
     pool.into_iter().nth(mid)
+}
+
+/// Escapes Markdown image alt text so brackets or newlines in filenames cannot break `![alt](url)`.
+fn escape_md_alt(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\n' | '\r' => out.push(' '),
+            '\\' | '[' | ']' | '(' | ')' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Escapes inline Markdown syntax characters in untrusted project strings (e.g. comp names).
+fn escape_md_inline(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\n' | '\r' => out.push(' '),
+            '\\' | '*' | '_' | '`' | '[' | ']' | '~' | '<' | '>' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Wraps `text` in a CommonMark-safe inline code span regardless of embedded backticks.
+fn md_code_span(text: &str) -> String {
+    let clean: String = text
+        .chars()
+        .map(|c| if matches!(c, '\n' | '\r') { ' ' } else { c })
+        .collect();
+    let mut max_run = 0usize;
+    let mut cur = 0usize;
+    for ch in clean.chars() {
+        if ch == '`' {
+            cur += 1;
+            max_run = max_run.max(cur);
+        } else {
+            cur = 0;
+        }
+    }
+    let fence = "`".repeat(max_run + 1);
+    let pad = clean.starts_with('`')
+        || clean.ends_with('`')
+        || (!clean.is_empty() && clean.chars().all(|c| c == ' '));
+    if pad {
+        format!("{fence} {clean} {fence}")
+    } else {
+        format!("{fence}{clean}{fence}")
+    }
 }
 
 /// Cases of [`note_decoding`] already logged in this run.
@@ -1440,6 +1705,10 @@ impl PreviewPane {
         self.preview = preview;
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "dispatches every PreviewData variant into PreviewBody state"
+    )]
     pub(in crate::explorer) fn handle_preview(
         &mut self,
         generation: u64,
@@ -1924,5 +2193,57 @@ mod svg_guard_tests {
         let many = "<g/>".repeat(super::SVG_MAX_TAGS + 1);
         assert!(!ok(format!("<svg>{many}</svg>").as_bytes()));
         assert!(ok(b"<svg><g/></svg>"));
+    }
+}
+
+#[cfg(test)]
+mod aep_and_design_preview_tests {
+    use super::{
+        escape_md_alt, escape_md_inline, md_code_span, relocate_aep_footage, shows_pixel_size,
+    };
+    use arke_core::{Entry, EntryKind, aep::AepFootageRef};
+    use std::path::{Path, PathBuf};
+
+    fn file(name: &str) -> Entry {
+        Entry::new(name, EntryKind::File, 4096, None, 0)
+    }
+
+    #[test]
+    fn markdown_escapers_neutralize_special_syntax() {
+        assert_eq!(escape_md_alt("shot[1](v2)\nfinal.png"), r"shot\[1\]\(v2\) final.png");
+        assert_eq!(escape_md_inline("**Main_Comp** `v1`"), r"\*\*Main\_Comp\*\* \`v1\`");
+        assert_eq!(md_code_span("plain/path.png"), "`plain/path.png`");
+        assert_eq!(md_code_span("has `tick` here"), "``has `tick` here``");
+        assert_eq!(md_code_span("`leading"), "`` `leading ``");
+    }
+
+    #[test]
+    fn relocates_aep_footage_relative_to_moved_project() {
+        let aep = Path::new(r"D:\Work\NewLoc\AE\scene.aep");
+        let fref = AepFootageRef {
+            fullpath: r"E:\OldDisk\OrigLoc\Render\shot01\frame_001.exr".to_owned(),
+            target_is_folder: false,
+            ascendcount_base: 1,
+            ascendcount_target: 2,
+        };
+        let cands = relocate_aep_footage(aep, &fref);
+        assert!(
+            cands.contains(&PathBuf::from(r"D:\Work\NewLoc\Render\shot01\frame_001.exr")),
+            "relocated candidates: {cands:?}"
+        );
+    }
+
+    #[test]
+    fn shows_pixel_size_for_photoshop_and_hdr_but_not_scene_thumbnails() {
+        assert!(shows_pixel_size(Path::new("a.psd"), &file("a.psd")));
+        assert!(shows_pixel_size(Path::new("a.psb"), &file("a.psb")));
+        assert!(shows_pixel_size(Path::new("a.exr"), &file("a.exr")));
+        assert!(shows_pixel_size(Path::new("a.hdr"), &file("a.hdr")));
+        assert!(shows_pixel_size(Path::new("a.tga"), &file("a.tga")));
+        assert!(!shows_pixel_size(Path::new("a.c4d"), &file("a.c4d")));
+        assert!(!shows_pixel_size(Path::new("a.blend"), &file("a.blend")));
+        assert!(!shows_pixel_size(Path::new("a.ai"), &file("a.ai")));
+        assert!(!shows_pixel_size(Path::new("a.aep"), &file("a.aep")));
+        assert!(!shows_pixel_size(Path::new("a.aepx"), &file("a.aepx")));
     }
 }

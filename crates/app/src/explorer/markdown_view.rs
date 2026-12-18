@@ -114,19 +114,40 @@ impl Layout<'_> {
         }
     }
 
+    fn with_picture_w(&self, width: Option<gpui::Pixels>) -> Self {
+        Self {
+            images: self.images,
+            large: self.large,
+            zoom: self.zoom,
+            max_picture_w: width,
+            body: self.body,
+            next_id: Cell::new(self.next_id.get()),
+            select: self.select,
+        }
+    }
+
+    fn narrow_picture_w(&self, inset: gpui::Pixels) -> Option<gpui::Pixels> {
+        self.max_picture_w.map(|w| (w - inset).max(px(24.)))
+    }
+
     fn block(&self, block: &Block, tone: Tone) -> AnyElement {
         match block {
             Block::Heading { level, text } => self.heading(*level, text),
             Block::Paragraph(text) => self.text(text, FontWeight::NORMAL, tone),
-            Block::Quote(blocks) => div()
-                .pl(theme::s_12())
-                .border_l_2()
-                .border_color(theme::line_strong())
-                .flex()
-                .flex_col()
-                .gap(theme::s_8())
-                .children(blocks.iter().map(|b| self.block(b, Tone::Quoted)))
-                .into_any_element(),
+            Block::Quote(blocks) => {
+                let inner = self.with_picture_w(self.narrow_picture_w(theme::s_12() + px(2.)));
+                let el = div()
+                    .pl(theme::s_12())
+                    .border_l_2()
+                    .border_color(theme::line_strong())
+                    .flex()
+                    .flex_col()
+                    .gap(theme::s_8())
+                    .children(blocks.iter().map(|b| inner.block(b, Tone::Quoted)))
+                    .into_any_element();
+                self.next_id.set(inner.next_id.get());
+                el
+            }
             Block::List { start, items } => self.list(*start, items, tone),
             Block::Code { lang, text, marks } => self.code(lang, text, marks),
             Block::Rule => div()
@@ -166,7 +187,8 @@ impl Layout<'_> {
         } else {
             theme::s_4()
         };
-        div()
+        let inner = self.with_picture_w(self.narrow_picture_w(theme::s_16() + theme::s_8()));
+        let el = div()
             .flex()
             .flex_col()
             .gap(gap)
@@ -200,10 +222,12 @@ impl Layout<'_> {
                             .flex()
                             .flex_col()
                             .gap(gap)
-                            .children(item.blocks.iter().map(|b| self.block(b, tone))),
+                            .children(item.blocks.iter().map(|b| inner.block(b, tone))),
                     )
             }))
-            .into_any_element()
+            .into_any_element();
+        self.next_id.set(inner.next_id.get());
+        el
     }
 
     /// A card with the language on top and colored code below; long lines wrap.
@@ -264,6 +288,15 @@ impl Layout<'_> {
     /// Header on a light wash, rules between rows and columns, cells aligned as the separator
     /// line says.
     fn table(&self, aligns: &[Align], head: &[Inline], rows: &[Vec<Inline>]) -> AnyElement {
+        let cols = head
+            .len()
+            .max(rows.iter().map(Vec::len).max().unwrap_or(0))
+            .max(1);
+        let cell_cap = self.max_picture_w.map(|w| {
+            let per_col = px(f32::from(w) / (cols as f32));
+            (per_col - theme::s_8() * 2. - px(2.)).max(px(24.))
+        });
+        let cell_layout = self.with_picture_w(cell_cap);
         let row = |cells: &[Inline], header: bool| {
             div().flex().when(header, |d| d.bg(theme::wash())).children(
                 cells.iter().enumerate().map(|(ix, cell)| {
@@ -278,7 +311,7 @@ impl Layout<'_> {
                         .when(align == Align::Center, gpui::Styled::text_center)
                         .when(align == Align::Right, gpui::Styled::text_right)
                         .when(ix > 0, |d| d.border_l_1().border_color(theme::line()))
-                        .child(self.text(
+                        .child(cell_layout.text_aligned(
                             cell,
                             if header {
                                 theme::FW_STRONG
@@ -286,11 +319,12 @@ impl Layout<'_> {
                                 FontWeight::NORMAL
                             },
                             Tone::Normal,
+                            align,
                         ))
                 }),
             )
         };
-        div()
+        let el = div()
             .rounded(theme::r_8())
             .border_1()
             .border_color(theme::line())
@@ -300,13 +334,25 @@ impl Layout<'_> {
                 rows.iter()
                     .map(|cells| row(cells, false).border_t_1().border_color(theme::line())),
             )
-            .into_any_element()
+            .into_any_element();
+        self.next_id.set(cell_layout.next_id.get());
+        el
     }
 
     /// Inline text; a picture that was read from the file's folder (#554) is drawn where its
     /// description was, ending the line it is in. Pictures alone in a paragraph (badges, a row of
     /// screenshots) sit side by side and wrap. Without a picture shown this is [`Self::text_plain`].
     fn text(&self, inline: &Inline, weight: FontWeight, tone: Tone) -> AnyElement {
+        self.text_aligned(inline, weight, tone, Align::None)
+    }
+
+    fn text_aligned(
+        &self,
+        inline: &Inline,
+        weight: FontWeight,
+        tone: Tone,
+        align: Align,
+    ) -> AnyElement {
         let mut shown = inline
             .images
             .iter()
@@ -338,21 +384,30 @@ impl Layout<'_> {
             .w_full()
             .flex()
             .gap(theme::s_8())
-            .when(only_pictures, |d| d.flex_row().flex_wrap().items_start())
+            .when(only_pictures, |d| {
+                d.flex_row()
+                    .flex_wrap()
+                    .items_start()
+                    .when(align == Align::Center, gpui::Styled::justify_center)
+                    .when(align == Align::Right, gpui::Styled::justify_end)
+            })
             .when(!only_pictures, gpui::Styled::flex_col)
             .children(parts)
             .into_any_element()
     }
 
-    /// A picture at its own size, at most as wide as the page.
+    /// A picture at its own size, at most as wide as the containing column/page.
     fn picture(&self, picture: &MdImage) -> AnyElement {
-        let ratio = picture.width as f32 / (picture.height as f32).max(1.);
+        let w_f = (picture.width as f32).max(1.);
+        let h_f = (picture.height as f32).max(1.);
+        let ratio = w_f / h_f;
         if let Some(cap_w) = self.max_picture_w {
-            let draw_w = (px(picture.width as f32) * self.zoom).min(cap_w).max(px(1.));
-            let draw_h = (draw_w / ratio.max(0.1)).max(px(1.));
+            let draw_w = (px(w_f) * self.zoom).min(cap_w).max(px(1.));
+            let draw_h = (draw_w / ratio).max(px(1.));
             return div()
                 .w(draw_w)
                 .h(draw_h)
+                .max_w_full()
                 .flex_none()
                 .rounded(theme::r_4())
                 .overflow_hidden()
@@ -366,7 +421,7 @@ impl Layout<'_> {
         }
         div()
             .w_full()
-            .max_w(px(picture.width as f32) * self.zoom)
+            .max_w(px(w_f) * self.zoom)
             .rounded(theme::r_4())
             .overflow_hidden()
             .child(

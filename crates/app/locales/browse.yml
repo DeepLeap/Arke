@@ -4948,6 +4948,150 @@ preview.md_image:
   it: "[immagine]"
   pl: "[obraz]"
   uk: "[зображення]"
+preview.aep_summary:
+  en: "**AE Project** · %{comps} comps · %{footage} footage"
+  zh-TW: "**AE 專案** · %{comps} 合成 · %{footage} 素材"
+  zh-CN: "**AE 工程** · %{comps} 合成 · %{footage} 素材"
+  de: "**AE-Projekt** · %{comps} Komp. · %{footage} Footage"
+  es: "**Proyecto AE** · %{comps} comp. · %{footage} material"
+  pt-BR: "**Projeto AE** · %{comps} comp. · %{footage} mídia"
+  ja: "**AE プロジェクト** · %{comps} コンポ · %{footage} 素材"
+  ru: "**Проект AE** · %{comps} комп. · %{footage} файлов"
+  fr: "**Projet AE** · %{comps} comp. · %{footage} médias"
+  ko: "**AE 프로젝트** · %{comps} 컴포지션 · %{footage} 푸티지"
+  th: "**โปรเจกต์ AE** · %{comps} คอมป์ · %{footage} ฟุตเทจ"
+  vi: "**Dự án AE** · %{comps} comp · %{footage} tư liệu"
+  it: "**Progetto AE** · %{comps} comp. · %{footage} file"
+  pl: "**Projekt AE** · %{comps} komp. · %{footage} zasobów"
+  uk: "**Проєкт AE** · %{comps} комп. · %{footage} файлів"
+preview.aep_untitled_comp:
+  en: Untitled comp
+  zh-TW: 未命名合成
+  zh-CN: 未命名合成
+  de: Unbenannte Komp.
+  es: Comp. sin título
+  pt-BR: Comp. sem título
+  ja: 名称未設定コンポ
+  ru: Безымянная комп.
+  fr: Comp. sans titre
+  ko: 제목 없는 컴포지션
+  th: คอมป์ไม่มีชื่อ
+  vi: Comp chưa đặt tên
+  it: Comp. senza titolo
+  pl: Komp. bez nazwy
+  uk: Комп. без назви
+preview.aep_unknown_size:
+  en: Unknown size
+  zh-TW: 未知尺寸
+  zh-CN: 未知尺寸
+  de: Unbekannte Größe
+  es: Tamaño desconocido
+  pt-BR: Tamanho desconhecido
+  ja: サイズ不明
+  ru: Неизвестный размер
+  fr: Taille inconnue
+  ko: 크기 알 수 없음
+  th: ไม่ทราบขนาด
+  vi: Không rõ kích thước
+  it: Dimensioni sconosciute
+  pl: Nieznany rozmiar
+  uk: Невідомий розмір
+preview.aep_layers:
+  en: "%{n} layers"
+  zh-TW: "%{n}層"
+  zh-CN: "%{n}层"
+  de: "%{n} Ebenen"
+  es: "%{n} capas"
+  pt-BR: "%{n} camadas"
+  ja: "%{n}レイヤー"
+  ru: "%{n} сл."
+  fr: "%{n} calques"
+  ko: "%{n}레이어"
+  th: "%{n} เลเยอร์"
+  vi: "%{n} lớp"
+  it: "%{n} livelli"
+  pl: "%{n} warstw"
+  uk: "%{n} шарів"
+preview.aep_more_comps:
+  en: "%{n} more compositions"
+  zh-TW: "另有 %{n} 個合成"
+  zh-CN: "另有 %{n} 个合成"
+  de: "%{n} weitere Kompositionen"
+  es: "%{n} composiciones más"
+  pt-BR: "mais %{n} composições"
+  ja: "他 %{n} 個のコンポジション"
+  ru: "ещё %{n} композиций"
+  fr: "%{n} autres compositions"
+  ko: "외 %{n}개 컴포지션"
+  th: "อีก %{n} คอมโพซิชัน"
+  vi: "thêm %{n} comp nữa"
+  it: "altre %{n} composizioni"
+  pl: "jeszcze %{n} kompozycji"
+  uk: "ще %{n} композицій"
+preview.aep_ref_note:
+  en: "Preview image from linked media %{name} (AE projects do not embed frames)."
+  zh-TW: "頂部參考圖取自關聯素材 %{name}（AE 專案本身不內嵌畫面影格）。"
+  zh-CN: "顶部参考图取自关联素材 %{name}（AE 工程本身不内嵌画面帧）。"
+  de: "Vorschaubild aus verknüpftem Medium %{name} (AE-Projekte betten keine Frames ein)."
+  es: "Vista previa del medio vinculado %{name} (los proyectos AE no incrustan fotogramas)."
+  pt-BR: "Prévia da mídia vinculada %{name} (projetos AE não incorporam quadros)."
+  ja: "上部プレビューは関連素材 %{name} を参照（AEプロジェクトはフレームを埋め込みません）。"
+  ru: "Превью из связанного файла %{name} (проекты AE не содержат встроенных кадров)."
+  fr: "Aperçu issu du média lié %{name} (les projets AE n’intègrent pas d’images)."
+  ko: "상단 미리보기는 연결된 푸티지 %{name} 참조(AE 프로젝트는 프레임을 포함하지 않습니다)."
+  th: "ภาพตัวอย่างจากสื่อที่เชื่อมโยง %{name} (โปรเจกต์ AE ไม่ฝังภาพเฟรม)"
+  vi: "Ảnh xem trước từ tư liệu liên kết %{name} (dự án AE không nhúng khung hình)."
+  it: "Anteprima dal file collegato %{name} (i progetti AE non incorporano fotogrammi)."
+  pl: "Podgląd z powiązanego pliku %{name} (projekty AE nie osadzają klatek)."
+  uk: "Попередній перегляд із пов’язаного файлу %{name} (проєкти AE не вбудовують кадри)."
+preview.aep_footage_heading:
+  en: Linked media
+  zh-TW: 關聯素材
+  zh-CN: 关联素材
+  de: Verknüpfte Medien
+  es: Medios vinculados
+  pt-BR: Mídias vinculadas
+  ja: 関連素材
+  ru: Связанные файлы
+  fr: Médias liés
+  ko: 연결된 푸티지
+  th: สื่อที่เชื่อมโยง
+  vi: Tư liệu liên kết
+  it: File collegati
+  pl: Powiązane zasoby
+  uk: Пов’язані файли
+preview.aep_more_footage:
+  en: "%{n} more media paths"
+  zh-TW: "另有 %{n} 條素材路徑"
+  zh-CN: "另有 %{n} 条素材路径"
+  de: "%{n} weitere Medienpfade"
+  es: "%{n} rutas más"
+  pt-BR: "mais %{n} caminhos"
+  ja: "他 %{n} 件の素材パス"
+  ru: "ещё %{n} путей"
+  fr: "%{n} autres chemins"
+  ko: "외 %{n}개 경로"
+  th: "อีก %{n} เส้นทาง"
+  vi: "thêm %{n} đường dẫn"
+  it: "altri %{n} percorsi"
+  pl: "jeszcze %{n} ścieżek"
+  uk: "ще %{n} шляхів"
+preview.aep_ref_fallback:
+  en: Linked media
+  zh-TW: 關聯素材
+  zh-CN: 关联素材
+  de: Verknüpftes Medium
+  es: Medio vinculado
+  pt-BR: Mídia vinculada
+  ja: 関連素材
+  ru: Связанный файл
+  fr: Média lié
+  ko: 연결된 푸티지
+  th: สื่อที่เชื่อมโยง
+  vi: Tư liệu liên kết
+  it: File collegato
+  pl: Powiązany plik
+  uk: Пов’язаний файл
 preview.in_last_column:
   en: Previewed in the last column
   zh-TW: "預覽顯示在最後一欄"

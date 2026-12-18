@@ -260,17 +260,64 @@ pub fn decode_photo_with(
     if let Some(orientation) = orientation {
         small.apply_orientation(orientation);
     }
-    let rgba = small.to_rgba8();
-    Ok(Photo {
-        image: Thumbnail {
+    let image = if matches!(format, Some(ImageFormat::Hdr | ImageFormat::OpenExr)) {
+        hdr_dynamic_to_thumbnail(&small)
+    } else {
+        let rgba = small.to_rgba8();
+        Thumbnail {
             width: rgba.width(),
             height: rgba.height(),
             rgba: rgba.into_raw(),
-        },
+        }
+    };
+    Ok(Photo {
+        image,
         width,
         height,
         info,
     })
+}
+
+/// Tone-maps a floating-point HDR/EXR [`DynamicImage`] to sRGB RGBA8 via ACES Filmic instead of
+/// linear `[0, 1]` clipping.
+fn hdr_dynamic_to_thumbnail(image: &DynamicImage) -> Thumbnail {
+    match image {
+        DynamicImage::ImageRgb32F(buf) => {
+            let (w, h) = buf.dimensions();
+            let mut rgba = Vec::with_capacity((w as usize) * (h as usize) * 4);
+            for p in buf.pixels() {
+                let [r, g, b] = crate::psd::hdr_rgb_to_srgb8(p.0[0], p.0[1], p.0[2]);
+                rgba.extend_from_slice(&[r, g, b, 255]);
+            }
+            Thumbnail {
+                width: w,
+                height: h,
+                rgba,
+            }
+        }
+        DynamicImage::ImageRgba32F(buf) => {
+            let (w, h) = buf.dimensions();
+            let mut rgba = Vec::with_capacity((w as usize) * (h as usize) * 4);
+            for p in buf.pixels() {
+                let [r, g, b] = crate::psd::hdr_rgb_to_srgb8(p.0[0], p.0[1], p.0[2]);
+                let a = (p.0[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                rgba.extend_from_slice(&[r, g, b, a]);
+            }
+            Thumbnail {
+                width: w,
+                height: h,
+                rgba,
+            }
+        }
+        _ => {
+            let rgba = image.to_rgba8();
+            Thumbnail {
+                width: rgba.width(),
+                height: rgba.height(),
+                rgba: rgba.into_raw(),
+            }
+        }
+    }
 }
 
 /// How much of a picture file [`picture_thumbnail`] reads first: a JPEG's EXIF block, which holds
@@ -562,17 +609,50 @@ pub fn design_thumbnail(
     design: crate::filetype::DesignFile,
     max_side: u32,
 ) -> Option<Thumbnail> {
+    design_thumbnail_with_turn(fs, path, design, max_side, None)
+}
+
+/// Like [`design_thumbnail`], acquiring `turn` before falling back to a full-file Photoshop
+/// composite decode so spinning disks do not thrash across concurrent grid thumbnail jobs.
+pub fn design_thumbnail_with_turn(
+    fs: &dyn crate::Fs,
+    path: &std::path::Path,
+    design: crate::filetype::DesignFile,
+    max_side: u32,
+    turn: Option<&parking_lot::Mutex<()>>,
+) -> Option<Thumbnail> {
+    use std::io::Seek as _;
     let embedded = match design {
         crate::filetype::DesignFile::Photoshop => {
-            let mut reader = fs.open(path).ok()?;
-            match crate::design::psd_thumbnail(&mut reader) {
-                Some(thumb) => thumb,
-                None => return psd_preview(fs, path, max_side).map(|photo| photo.image),
+            let file = fs.open(path).ok()?;
+            let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
+            if let Some(thumb) = crate::design::psd_thumbnail(&mut reader) {
+                thumb
+            } else {
+                let _guard = turn.map(parking_lot::Mutex::lock);
+                reader.seek(std::io::SeekFrom::Start(0)).ok()?;
+                let composite = crate::design::psd_composite_preview(&mut reader, max_side)?;
+                return Some(Thumbnail {
+                    width: composite.width,
+                    height: composite.height,
+                    rgba: composite.rgba,
+                });
             }
         }
         crate::filetype::DesignFile::Cinema4D => {
             let mut reader = fs.open(path).ok()?;
             crate::design::c4d_thumbnail(&mut reader)?
+        }
+        crate::filetype::DesignFile::Blender => {
+            let file = fs.open(path).ok()?;
+            let thumb = crate::blend::blend_thumbnail(file)?;
+            let rgba = image::RgbaImage::from_raw(thumb.width, thumb.height, thumb.rgba)?;
+            let fitted = fit(DynamicImage::ImageRgba8(rgba), max_side).to_rgba8();
+            return Some(Thumbnail {
+                width: fitted.width(),
+                height: fitted.height(),
+                rgba: fitted.into_raw(),
+            });
         }
         crate::filetype::DesignFile::Epub => crate::epub::epub_cover(fs.open(path).ok()?)?,
         crate::filetype::DesignFile::Illustrator => {
@@ -601,6 +681,43 @@ pub fn psd_preview(
         },
         width: composite.doc_width,
         height: composite.doc_height,
+        info: None,
+    })
+}
+
+/// Single-open Photoshop preview loader: tries [`crate::design::psd_composite_preview`] first, and
+/// if the file lacks real merged data (resource ID 1057) or uses an unsupported format, rewinds
+/// the same handle to decode resource 1036/1033 while preserving the document's true header
+/// dimensions. Background thread.
+pub fn psd_preview_or_thumb(
+    fs: &dyn crate::Fs,
+    path: &std::path::Path,
+    max_side: u32,
+) -> Option<Photo> {
+    use std::io::Seek as _;
+    let file = fs.open(path).ok()?;
+    let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
+    if let Some(composite) = crate::design::psd_composite_preview(&mut reader, max_side) {
+        return Some(Photo {
+            image: Thumbnail {
+                width: composite.width,
+                height: composite.height,
+                rgba: composite.rgba,
+            },
+            width: composite.doc_width,
+            height: composite.doc_height,
+            info: None,
+        });
+    }
+    reader.seek(std::io::SeekFrom::Start(0)).ok()?;
+    let (doc_width, doc_height) = crate::design::psd_dimensions(&mut reader)?;
+    reader.seek(std::io::SeekFrom::Start(0)).ok()?;
+    let embedded = crate::design::psd_thumbnail(&mut reader)?;
+    let image = embedded_thumbnail(&embedded, max_side)?;
+    Some(Photo {
+        image,
+        width: doc_width,
+        height: doc_height,
         info: None,
     })
 }

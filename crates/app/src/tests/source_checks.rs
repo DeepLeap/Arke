@@ -1076,6 +1076,11 @@ const SHARED_STATE: &[(&str, &str)] = &[
         "images and PDFs Windows makes the thumbnail of; the failed load that adds one redraws",
     ),
     (
+        "media.rs ASK_PDF",
+        "PDF-compatible design files rendered via the PDF loader; the failed load that adds one \
+         redraws",
+    ),
+    (
         "media/cloud.rs NONE_UNTIL",
         "online-only files with no cloud thumbnail; the failed load that adds one redraws",
     ),

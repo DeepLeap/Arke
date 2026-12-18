@@ -109,7 +109,8 @@ pub fn mostly_media(entries: &[Entry]) -> bool {
 pub fn kind_for_extension(ext: &str) -> FileKind {
     match ext {
         "png" | "jpg" | "jpeg" | "jfif" | "gif" | "bmp" | "webp" | "tif" | "tiff" | "ico"
-        | "cur" | "svg" | "heic" | "heif" | "avif" | "jxl" | "psd" => FileKind::Image,
+        | "cur" | "svg" | "heic" | "heif" | "avif" | "jxl" | "psd" | "psb" | "tga" | "hdr"
+        | "exr" => FileKind::Image,
         // Camera raw files (#333), shown by the preview they carry.
         ext if crate::raw::is_raw_extension(ext) => FileKind::Image,
         "mp4" | "mkv" | "mov" | "avi" | "wmv" | "webm" | "flv" | "m4v" | "mpg" | "mpeg" => {
@@ -427,8 +428,10 @@ pub enum DesignFile {
     Photoshop,
     /// Illustrator (`.ai`): the thumbnail in its XMP metadata (or PDF-compatible artboards).
     Illustrator,
-    /// Cinema 4D (`.c4d`): the viewport preview JPEG embedded near the scene header.
+    /// Cinema 4D (`.c4d`): the viewport preview JPEG or PNG embedded near the scene header.
     Cinema4D,
+    /// Blender (`.blend`): the embedded `TEST` viewport thumbnail block.
+    Blender,
     /// EPUB book (`.epub`): its cover image, named in the package file (#748).
     Epub,
 }
@@ -439,14 +442,15 @@ pub fn design_file(ext: &str) -> Option<DesignFile> {
         "psd" | "psb" => Some(DesignFile::Photoshop),
         "ai" => Some(DesignFile::Illustrator),
         "c4d" => Some(DesignFile::Cinema4D),
+        "blend" => Some(DesignFile::Blender),
         "epub" => Some(DesignFile::Epub),
         _ => None,
     }
 }
 
-/// Whether `ext` (lowercase) is an After Effects binary project file (`.aep`, `.aet`).
+/// Whether `ext` (lowercase) is an After Effects project file (`.aep`, `.aet`, `.aepx`).
 pub fn is_aep_extension(ext: &str) -> bool {
-    matches!(ext, "aep" | "aet")
+    matches!(ext, "aep" | "aet" | "aepx")
 }
 
 /// Design files get the thumbnail they carry: only the part of the file that holds it is read, so
@@ -506,7 +510,18 @@ pub fn can_device_thumbnail(entry: &Entry) -> bool {
 fn is_decodable_image_extension(ext: &str) -> bool {
     matches!(
         ext,
-        "png" | "jpg" | "jpeg" | "jfif" | "gif" | "bmp" | "webp" | "tif" | "tiff"
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "jfif"
+            | "gif"
+            | "bmp"
+            | "webp"
+            | "tif"
+            | "tiff"
+            | "tga"
+            | "hdr"
+            | "exr"
     )
 }
 

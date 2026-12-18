@@ -17,6 +17,7 @@
 )]
 
 pub mod aep;
+pub mod blend;
 pub mod design;
 pub mod epub;
 pub mod exif;
@@ -25,6 +26,7 @@ mod jxl;
 pub mod markdown;
 pub mod office;
 pub mod photo_header;
+pub mod psd;
 pub mod raw;
 pub mod text;
 pub mod text_lines;

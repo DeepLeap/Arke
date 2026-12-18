@@ -416,10 +416,14 @@ dependencies = [
 name = "arke-formats"
 version = "0.0.0"
 dependencies = [
+ "flate2",
  "jiff",
  "log",
  "pulldown-cmark",
  "quick-xml 0.42.0",
+ "ruzstd",
+ "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "zip",
 ]

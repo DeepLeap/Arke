@@ -1,30 +1,33 @@
-//! Adobe After Effects project (`.aep` / `.aet`) structure reader.
+//! Adobe After Effects project (`.aep` / `.aet` / `.aepx`) structure reader.
 //!
-//! Standard `.aep` files do not embed a rendered preview image; instead they store an IFF
-//! (`RIFX`/`Egg!`) tree of folders, compositions (name, dimensions, frame rate, layer count) and
-//! footage references (`Als2`/`alas`). Parsing those chunks lets the preview pane show what is
-//! inside an After Effects project and locate local referenced media without launching AE.
+//! Standard `.aep` / `.aepx` files do not embed a rendered preview image; instead they store a
+//! tree of folders, compositions (name, dimensions, frame rate, layer count) and footage
+//! references (`Als2`/`alas`). Parsing those chunks lets the preview pane show what is inside an
+//! After Effects project and locate local referenced media without launching AE.
 
 use std::collections::HashSet;
 
-/// Largest `.aep` / `.aet` file parsed for preview. Most real projects are a few hundred KB to a
-/// few dozen MB.
+use quick_xml::Reader as XmlReader;
+use quick_xml::events::Event as XmlEvent;
+use serde::Deserialize;
+
+/// Largest `.aep` / `.aet` / `.aepx` file parsed for preview.
 pub const MAX_AEP_BYTES: u64 = 64 * 1024 * 1024;
-/// Maximum folder nesting depth walked inside an IFF tree.
+/// Maximum folder nesting depth walked inside a project tree.
 const MAX_DEPTH: usize = 16;
 /// Maximum items collected from one project.
 const MAX_ITEMS: usize = 2048;
-/// Maximum unique footage paths kept for display and reference lookup.
+/// Maximum unique footage references kept for display and relative relocation.
 const MAX_FOOTAGE_PATHS: usize = 128;
 
 /// One composition inside an After Effects project.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AepComp {
-    /// Composition name (`Utf8` chunk).
+    /// Composition name (`Utf8` or `LIST/tdsn -> Utf8` chunk); empty when unnamed in the file.
     pub name: String,
-    /// Frame width in pixels (`cdta` offset 140), 0 if unavailable.
+    /// Frame width in pixels (`cdta` offset 140), 0 if unavailable or out of sanity range.
     pub width: u16,
-    /// Frame height in pixels (`cdta` offset 142), 0 if unavailable.
+    /// Frame height in pixels (`cdta` offset 142), 0 if unavailable or out of sanity range.
     pub height: u16,
     /// Frame rate in frames per second (`cdta` offset 156 + fractional 158), 0 if unavailable.
     pub fps: f32,
@@ -32,23 +35,64 @@ pub struct AepComp {
     pub layers: usize,
 }
 
-/// Summary extracted from an After Effects binary project file.
+/// External footage path and relative relocation metadata from an AE `alas` JSON record.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AepFootageRef {
+    /// Original absolute path saved by After Effects.
+    pub fullpath: String,
+    /// Whether the footage reference points to an image sequence directory.
+    pub target_is_folder: bool,
+    /// Number of parent directories to ascend from the `.aep` file to reach the shared ancestor.
+    pub ascendcount_base: u32,
+    /// Number of parent directories from the target to the shared ancestor.
+    pub ascendcount_target: u32,
+}
+
+/// Summary extracted from an After Effects binary (`.aep`/`.aet`) or XML (`.aepx`) project file.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AepSummary {
+    /// After Effects version decoded from `head` (e.g. `"24.5"`), when available.
+    pub ae_version: Option<String>,
     /// OCIO color management config name, if present in the project header.
     pub ocio_config: Option<String>,
     /// Compositions found in the project.
     pub comps: Vec<AepComp>,
-    /// Unique external footage paths referenced by `Als2`/`alas` records.
-    pub footage_paths: Vec<String>,
+    /// Unique external footage references extracted from `Als2`/`alas` records.
+    pub footage_refs: Vec<AepFootageRef>,
     /// Number of footage items counted in the project tree.
     pub footage_count: usize,
     /// Number of folder items counted in the project tree.
     pub folder_count: usize,
 }
 
-/// Parses an After Effects binary project (`RIFX ... Egg!`) from `bytes`. Returns `None` if the
-/// buffer is not an AE binary project.
+#[derive(Deserialize)]
+struct AlasJson {
+    #[serde(default)]
+    fullpath: String,
+    #[serde(default)]
+    target_is_folder: bool,
+    #[serde(default)]
+    ascendcount_base: u32,
+    #[serde(default)]
+    ascendcount_target: u32,
+}
+
+#[derive(Deserialize)]
+struct OcioHeaderJson {
+    #[serde(default, rename = "ocioConfigurationFile")]
+    ocio_configuration_file: String,
+}
+
+/// Parses either a binary After Effects project (`.aep`/`.aet`, `RIFX ... Egg!`) or an XML
+/// project (`.aepx`). Returns `None` if `bytes` is neither.
+pub fn parse_project(bytes: &[u8]) -> Option<AepSummary> {
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFX" && &bytes[8..12] == b"Egg!" {
+        return parse_aep(bytes);
+    }
+    parse_aepx(bytes)
+}
+
+/// Parses an After Effects binary project (`RIFX ... Egg!`) from `bytes`.
 pub fn parse_aep(bytes: &[u8]) -> Option<AepSummary> {
     if bytes.len() < 12 || &bytes[..4] != b"RIFX" || &bytes[8..12] != b"Egg!" {
         return None;
@@ -56,6 +100,193 @@ pub fn parse_aep(bytes: &[u8]) -> Option<AepSummary> {
     let mut state = WalkState::default();
     walk_top(bytes, 12, bytes.len(), &mut state);
     Some(state.summary)
+}
+
+#[derive(Default)]
+struct XmlItem {
+    item_type: Option<u16>,
+    name: String,
+    cdta: Option<Vec<u8>>,
+    layers: usize,
+    footage: Vec<AepFootageRef>,
+}
+
+/// Parses an After Effects XML project (`.aepx`, `<AfterEffectsProject>`).
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-pass XML state machine mapping aepx tags into AepSummary"
+)]
+pub fn parse_aepx(bytes: &[u8]) -> Option<AepSummary> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let head_end = text.floor_char_boundary(text.len().min(512));
+    if !text[..head_end].contains("AfterEffectsProject") {
+        return None;
+    }
+    let mut reader = XmlReader::from_str(text);
+    reader.config_mut().trim_text(true);
+    let mut state = WalkState::default();
+
+    let mut items: Vec<XmlItem> = Vec::new();
+    let mut in_text_tag: Option<&'static str> = None;
+    let mut in_tdsn = false;
+
+    loop {
+        match reader.read_event() {
+            Ok(XmlEvent::Start(e)) => {
+                let tag = e.name();
+                let local = tag.as_ref();
+                if local == "Item" {
+                    if state.items_visited < MAX_ITEMS {
+                        state.items_visited += 1;
+                        items.push(XmlItem::default());
+                    }
+                } else if local == "tdsn" {
+                    in_tdsn = true;
+                } else if local == "Layr" {
+                    if let Some(cur) = items.last_mut() {
+                        cur.layers += 1;
+                    }
+                } else if local == "Utf8" || local == "string" {
+                    in_text_tag = Some("utf8");
+                } else if local == "alas" {
+                    in_text_tag = Some("alas");
+                } else if local == "head" {
+                    if let Some(bdata) = xml_bdata_attr(&e)
+                        && state.summary.ae_version.is_none()
+                    {
+                        state.summary.ae_version = parse_head_version(&bdata);
+                    }
+                } else if local == "idta" {
+                    if let Some(cur) = items.last_mut()
+                        && cur.item_type.is_none()
+                        && let Some(bdata) = xml_bdata_attr(&e)
+                    {
+                        cur.item_type = read_be_u16(&bdata, 0);
+                    }
+                } else if local == "cdta"
+                    && let Some(cur) = items.last_mut()
+                    && cur.cdta.is_none()
+                    && let Some(bdata) = xml_bdata_attr(&e)
+                {
+                    cur.cdta = Some(bdata);
+                }
+            }
+            Ok(XmlEvent::Empty(e)) => {
+                let tag = e.name();
+                let local = tag.as_ref();
+                if local == "head" {
+                    if let Some(bdata) = xml_bdata_attr(&e)
+                        && state.summary.ae_version.is_none()
+                    {
+                        state.summary.ae_version = parse_head_version(&bdata);
+                    }
+                } else if local == "idta" {
+                    if let Some(cur) = items.last_mut()
+                        && cur.item_type.is_none()
+                        && let Some(bdata) = xml_bdata_attr(&e)
+                    {
+                        cur.item_type = read_be_u16(&bdata, 0);
+                    }
+                } else if local == "cdta" {
+                    if let Some(cur) = items.last_mut()
+                        && cur.cdta.is_none()
+                        && let Some(bdata) = xml_bdata_attr(&e)
+                    {
+                        cur.cdta = Some(bdata);
+                    }
+                } else if local == "Layr"
+                    && let Some(cur) = items.last_mut()
+                {
+                    cur.layers += 1;
+                }
+            }
+            Ok(XmlEvent::Text(t)) => {
+                if let Some(kind) = in_text_tag {
+                    let content = t.xml10_content();
+                    let trimmed = content.trim_matches('\0').trim();
+                    match kind {
+                        "utf8" => {
+                            if let Some(cur) = items.last_mut() {
+                                if cur.name.is_empty()
+                                    && !trimmed.is_empty()
+                                    && (in_tdsn || cur.cdta.is_none())
+                                {
+                                    trimmed.clone_into(&mut cur.name);
+                                }
+                            } else if state.summary.ocio_config.is_none()
+                                && let Some(ocio) = parse_ocio_json(trimmed)
+                            {
+                                state.summary.ocio_config = Some(ocio);
+                            }
+                        }
+                        "alas" => {
+                            if let Some(cur) = items.last_mut()
+                                && let Some(fref) = parse_alas_json(trimmed)
+                            {
+                                cur.footage.push(fref);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Ok(XmlEvent::End(e)) => {
+                let tag = e.name();
+                let local = tag.as_ref();
+                if local == "Utf8" || local == "string" || local == "alas" {
+                    in_text_tag = None;
+                } else if local == "tdsn" {
+                    in_tdsn = false;
+                } else if local == "Item"
+                    && let Some(done) = items.pop()
+                {
+                    record_item(
+                        done.item_type,
+                        done.name,
+                        done.cdta.as_deref(),
+                        done.layers,
+                        done.footage,
+                        &mut state,
+                    );
+                }
+            }
+            Ok(XmlEvent::Eof) => break,
+            Err(_) => return None,
+            _ => {}
+        }
+    }
+    Some(state.summary)
+}
+
+fn xml_bdata_attr(e: &quick_xml::events::BytesStart<'_>) -> Option<Vec<u8>> {
+    for attr in e.attributes().flatten() {
+        if attr.key.as_ref() == "bdata" {
+            return decode_hex(&attr.value);
+        }
+    }
+    None
+}
+
+fn decode_hex(text: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(text.len() / 2);
+    let mut hi: Option<u8> = None;
+    for b in text.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        let nibble = match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            _ => return None,
+        };
+        if let Some(h) = hi.take() {
+            out.push((h << 4) | nibble);
+        } else {
+            hi = Some(nibble);
+        }
+    }
+    hi.is_none().then_some(out)
 }
 
 #[derive(Default)]
@@ -75,9 +306,56 @@ fn read_be_u32(bytes: &[u8], off: usize) -> Option<u32> {
     Some(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
+/// Decodes After Effects' bit-packed version word from bytes `4..8` of the `head` chunk.
+fn parse_head_version(head: &[u8]) -> Option<String> {
+    let w = read_be_u32(head, 4)?;
+    let major = (((w >> 24) & 3) << 3) | ((w >> 19) & 7);
+    let minor = (w >> 15) & 0xF;
+    let bugfix = (w >> 11) & 0xF;
+    if !(1..=99).contains(&major) {
+        return None;
+    }
+    if bugfix > 0 {
+        Some(format!("{major}.{minor}.{bugfix}"))
+    } else {
+        Some(format!("{major}.{minor}"))
+    }
+}
+
+fn parse_ocio_json(text: &str) -> Option<String> {
+    let trimmed = text.trim_matches('\0').trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let parsed: OcioHeaderJson = serde_json::from_str(trimmed).ok()?;
+    (!parsed.ocio_configuration_file.is_empty()).then_some(parsed.ocio_configuration_file)
+}
+
+fn parse_alas_json(text: &str) -> Option<AepFootageRef> {
+    let trimmed = text.trim_matches('\0').trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let parsed: AlasJson = serde_json::from_str(trimmed).ok()?;
+    if parsed.fullpath.is_empty() {
+        return None;
+    }
+    Some(AepFootageRef {
+        fullpath: parsed.fullpath,
+        target_is_folder: parsed.target_is_folder,
+        ascendcount_base: parsed.ascendcount_base,
+        ascendcount_target: parsed.ascendcount_target,
+    })
+}
+
+fn next_chunk(pos: usize, sz: usize) -> Option<usize> {
+    let aligned = sz.checked_add(sz & 1)?;
+    pos.checked_add(8)?.checked_add(aligned)
+}
+
 fn walk_top(bytes: &[u8], start: usize, end: usize, state: &mut WalkState) {
     let mut pos = start;
-    while pos + 8 <= end {
+    while end.saturating_sub(pos) >= 8 {
         let Some(tag) = bytes.get(pos..pos + 4) else {
             break;
         };
@@ -87,10 +365,11 @@ fn walk_top(bytes: &[u8], start: usize, end: usize, state: &mut WalkState) {
         let sz = sz as usize;
         let body_start = pos + 8;
         let body_end = body_start.saturating_add(sz).min(end);
-        if tag == b"Utf8" && state.summary.ocio_config.is_none() {
+        if tag == b"head" && state.summary.ae_version.is_none() {
+            state.summary.ae_version = parse_head_version(&bytes[body_start..body_end]);
+        } else if tag == b"Utf8" && state.summary.ocio_config.is_none() {
             if let Ok(text) = std::str::from_utf8(&bytes[body_start..body_end])
-                && let Some(ocio) = extract_json_string(text, "ocioConfigurationFile")
-                && !ocio.is_empty()
+                && let Some(ocio) = parse_ocio_json(text)
             {
                 state.summary.ocio_config = Some(ocio);
             }
@@ -100,11 +379,10 @@ fn walk_top(bytes: &[u8], start: usize, end: usize, state: &mut WalkState) {
         {
             walk_folder(bytes, body_start + 4, body_end, 0, state);
         }
-        let step = 8usize.saturating_add(sz).saturating_add(sz & 1);
-        if step == 0 {
+        let Some(next) = next_chunk(pos, sz) else {
             break;
-        }
-        pos = pos.saturating_add(step);
+        };
+        pos = next;
     }
 }
 
@@ -113,7 +391,7 @@ fn walk_folder(bytes: &[u8], start: usize, end: usize, depth: usize, state: &mut
         return;
     }
     let mut pos = start;
-    while pos + 8 <= end && state.items_visited < MAX_ITEMS {
+    while end.saturating_sub(pos) >= 8 && state.items_visited < MAX_ITEMS {
         let Some(tag) = bytes.get(pos..pos + 4) else {
             break;
         };
@@ -133,11 +411,10 @@ fn walk_folder(bytes: &[u8], start: usize, end: usize, depth: usize, state: &mut
                 walk_folder(bytes, body_start + 4, body_end, depth + 1, state);
             }
         }
-        let step = 8usize.saturating_add(sz).saturating_add(sz & 1);
-        if step == 0 {
+        let Some(next) = next_chunk(pos, sz) else {
             break;
-        }
-        pos = pos.saturating_add(step);
+        };
+        pos = next;
     }
 }
 
@@ -148,9 +425,9 @@ fn parse_item(bytes: &[u8], start: usize, end: usize, depth: usize, state: &mut 
     let mut cdta: Option<&[u8]> = None;
     let mut layers = 0usize;
     let mut subfolders: Vec<(usize, usize)> = Vec::new();
-    let mut footage_found: Vec<String> = Vec::new();
+    let mut footage_found: Vec<AepFootageRef> = Vec::new();
 
-    while pos + 8 <= end {
+    while end.saturating_sub(pos) >= 8 {
         let Some(tag) = bytes.get(pos..pos + 4) else {
             break;
         };
@@ -177,6 +454,10 @@ fn parse_item(bytes: &[u8], start: usize, end: usize, depth: usize, state: &mut 
                         subfolders.push((body_start + 4, body_end));
                     } else if sub == b"Layr" {
                         layers += 1;
+                    } else if sub == b"tdsn" && name.is_empty() {
+                        if let Some(tdsn_name) = read_tdsn_name(bytes, body_start + 4, body_end) {
+                            name = tdsn_name;
+                        }
                     } else if sub == b"Pin " {
                         collect_pin_paths(bytes, body_start + 4, body_end, &mut footage_found);
                     }
@@ -184,13 +465,46 @@ fn parse_item(bytes: &[u8], start: usize, end: usize, depth: usize, state: &mut 
             }
             _ => {}
         }
-        let step = 8usize.saturating_add(sz).saturating_add(sz & 1);
-        if step == 0 {
+        let Some(next) = next_chunk(pos, sz) else {
             break;
-        }
-        pos = pos.saturating_add(step);
+        };
+        pos = next;
     }
 
+    record_item(item_type, name, cdta, layers, footage_found, state);
+
+    for (sf_start, sf_end) in subfolders {
+        walk_folder(bytes, sf_start, sf_end, depth + 1, state);
+    }
+}
+
+fn read_tdsn_name(bytes: &[u8], start: usize, end: usize) -> Option<String> {
+    let mut pos = start;
+    while end.saturating_sub(pos) >= 8 {
+        let tag = bytes.get(pos..pos + 4)?;
+        let sz = read_be_u32(bytes, pos + 4)? as usize;
+        let body_start = pos + 8;
+        let body_end = body_start.saturating_add(sz).min(end);
+        if tag == b"Utf8" {
+            let raw = String::from_utf8_lossy(&bytes[body_start..body_end]);
+            let trimmed = raw.trim_matches('\0').trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+        pos = next_chunk(pos, sz)?;
+    }
+    None
+}
+
+fn record_item(
+    item_type: Option<u16>,
+    name: String,
+    cdta: Option<&[u8]>,
+    layers: usize,
+    footage_found: Vec<AepFootageRef>,
+    state: &mut WalkState,
+) {
     match item_type {
         // Folder item
         Some(1) => state.summary.folder_count += 1,
@@ -198,11 +512,7 @@ fn parse_item(bytes: &[u8], start: usize, end: usize, depth: usize, state: &mut 
         Some(4) => {
             let (width, height, fps) = cdta.map_or((0, 0, 0.0), parse_cdta);
             state.summary.comps.push(AepComp {
-                name: if name.is_empty() {
-                    "未命名合成".to_owned()
-                } else {
-                    name
-                },
+                name,
                 width,
                 height,
                 fps,
@@ -212,34 +522,40 @@ fn parse_item(bytes: &[u8], start: usize, end: usize, depth: usize, state: &mut 
         // Footage item
         Some(7) => {
             state.summary.footage_count += 1;
-            for path in footage_found {
-                if state.summary.footage_paths.len() < MAX_FOOTAGE_PATHS
-                    && state.seen_paths.insert(path.clone())
+            for fref in footage_found {
+                if state.summary.footage_refs.len() < MAX_FOOTAGE_PATHS
+                    && state.seen_paths.insert(fref.fullpath.clone())
                 {
-                    state.summary.footage_paths.push(path);
+                    state.summary.footage_refs.push(fref);
                 }
             }
         }
         _ => {}
     }
-
-    for (sf_start, sf_end) in subfolders {
-        walk_folder(bytes, sf_start, sf_end, depth + 1, state);
-    }
 }
 
 fn parse_cdta(cdta: &[u8]) -> (u16, u16, f32) {
-    let width = read_be_u16(cdta, 140).unwrap_or(0);
-    let height = read_be_u16(cdta, 142).unwrap_or(0);
+    let raw_w = read_be_u16(cdta, 140).unwrap_or(0);
+    let raw_h = read_be_u16(cdta, 142).unwrap_or(0);
+    let (width, height) = if (1..=30_000).contains(&raw_w) && (1..=30_000).contains(&raw_h) {
+        (raw_w, raw_h)
+    } else {
+        (0, 0)
+    };
     let fps_int = read_be_u16(cdta, 156).unwrap_or(0);
     let fps_frac = read_be_u16(cdta, 158).unwrap_or(0);
-    let fps = f32::from(fps_int) + f32::from(fps_frac) / 65536.0;
+    let raw_fps = f32::from(fps_int) + f32::from(fps_frac) / 65536.0;
+    let fps = if (0.1..=1000.0).contains(&raw_fps) {
+        raw_fps
+    } else {
+        0.0
+    };
     (width, height, fps)
 }
 
-fn collect_pin_paths(bytes: &[u8], start: usize, end: usize, out: &mut Vec<String>) {
+fn collect_pin_paths(bytes: &[u8], start: usize, end: usize, out: &mut Vec<AepFootageRef>) {
     let mut pos = start;
-    while pos + 8 <= end {
+    while end.saturating_sub(pos) >= 8 {
         let Some(tag) = bytes.get(pos..pos + 4) else {
             break;
         };
@@ -255,17 +571,16 @@ fn collect_pin_paths(bytes: &[u8], start: usize, end: usize, out: &mut Vec<Strin
         {
             collect_alas(bytes, body_start + 4, body_end, out);
         }
-        let step = 8usize.saturating_add(sz).saturating_add(sz & 1);
-        if step == 0 {
+        let Some(next) = next_chunk(pos, sz) else {
             break;
-        }
-        pos = pos.saturating_add(step);
+        };
+        pos = next;
     }
 }
 
-fn collect_alas(bytes: &[u8], start: usize, end: usize, out: &mut Vec<String>) {
+fn collect_alas(bytes: &[u8], start: usize, end: usize, out: &mut Vec<AepFootageRef>) {
     let mut pos = start;
-    while pos + 8 <= end {
+    while end.saturating_sub(pos) >= 8 {
         let Some(tag) = bytes.get(pos..pos + 4) else {
             break;
         };
@@ -277,55 +592,15 @@ fn collect_alas(bytes: &[u8], start: usize, end: usize, out: &mut Vec<String>) {
         let body_end = body_start.saturating_add(sz).min(end);
         if tag == b"alas" {
             let text = String::from_utf8_lossy(&bytes[body_start..body_end]);
-            if let Some(path) = extract_json_string(&text, "fullpath")
-                && !path.is_empty()
-            {
-                out.push(path);
+            if let Some(fref) = parse_alas_json(&text) {
+                out.push(fref);
             }
         }
-        let step = 8usize.saturating_add(sz).saturating_add(sz & 1);
-        if step == 0 {
+        let Some(next) = next_chunk(pos, sz) else {
             break;
-        }
-        pos = pos.saturating_add(step);
+        };
+        pos = next;
     }
-}
-
-/// Extracts a JSON string value for `"key"` from a flat JSON object (`alas` or header `Utf8`),
-/// unescaping standard JSON escape sequences (`\"`, `\\`, `\/`, `\uXXXX`).
-fn extract_json_string(json: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let after_key = json.get(json.find(&needle)? + needle.len()..)?;
-    let after_colon = after_key.trim_start().strip_prefix(':')?.trim_start();
-    let rest = after_colon.strip_prefix('"')?;
-    let mut out = String::new();
-    let mut chars = rest.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => return Some(out),
-            '\\' => match chars.next()? {
-                '"' => out.push('"'),
-                '\\' => out.push('\\'),
-                '/' => out.push('/'),
-                'n' => out.push('\n'),
-                'r' => out.push('\r'),
-                't' => out.push('\t'),
-                'u' => {
-                    let mut hex = String::with_capacity(4);
-                    for _ in 0..4 {
-                        hex.push(chars.next()?);
-                    }
-                    let code = u32::from_str_radix(&hex, 16).ok()?;
-                    if let Some(ch) = char::from_u32(code) {
-                        out.push(ch);
-                    }
-                }
-                other => out.push(other),
-            },
-            other => out.push(other),
-        }
-    }
-    None
 }
 
 #[cfg(test)]
@@ -352,7 +627,12 @@ mod tests {
     }
 
     #[test]
-    fn parses_comp_and_footage_from_rifx_aep() {
+    fn parses_comp_tdsn_version_and_surrogate_footage_from_rifx_aep() {
+        let mut head = vec![0u8; 20];
+        // major=24 (0b11_000 -> high2=3, low3=0), minor=5, bugfix=1
+        let ver_word: u32 = (3 << 24) | (5 << 15) | (1 << 11);
+        head[4..8].copy_from_slice(&ver_word.to_be_bytes());
+
         let mut cdta = vec![0u8; 204];
         cdta[140..142].copy_from_slice(&1920u16.to_be_bytes());
         cdta[142..144].copy_from_slice(&1080u16.to_be_bytes());
@@ -362,7 +642,7 @@ mod tests {
             b"Item",
             &[
                 chunk(b"idta", &4u16.to_be_bytes()),
-                chunk(b"Utf8", "主合成".as_bytes()),
+                list(b"tdsn", &[chunk(b"Utf8", "MainComp".as_bytes())]),
                 chunk(b"cdta", &cdta),
                 list(b"Layr", &[]),
                 list(b"Layr", &[]),
@@ -377,7 +657,10 @@ mod tests {
                     b"Pin ",
                     &[list(
                         b"Als2",
-                        &[chunk(b"alas", br#"{"fullpath":"D:\\Work\\shot01.png"}"#)],
+                        &[chunk(
+                            b"alas",
+                            br#"{"fullpath":"D:\\Work\\\uD83D\uDE80\\shot01.png","target_is_folder":false,"ascendcount_base":2,"ascendcount_target":1}"#,
+                        )],
                     )],
                 ),
             ],
@@ -386,6 +669,7 @@ mod tests {
         let mut aep = b"RIFX".to_vec();
         let body = [
             b"Egg!".to_vec(),
+            chunk(b"head", &head),
             chunk(b"Utf8", br#"{"ocioConfigurationFile":"ACES 1.2"}"#),
             fold,
         ]
@@ -393,20 +677,57 @@ mod tests {
         aep.extend_from_slice(&u32::try_from(body.len()).unwrap().to_be_bytes());
         aep.extend_from_slice(&body);
 
-        let parsed = parse_aep(&aep).unwrap();
+        let parsed = parse_project(&aep).unwrap();
+        assert_eq!(parsed.ae_version.as_deref(), Some("24.5.1"));
         assert_eq!(parsed.ocio_config.as_deref(), Some("ACES 1.2"));
         assert_eq!(parsed.comps.len(), 1);
-        assert_eq!(parsed.comps[0].name, "主合成");
+        assert_eq!(parsed.comps[0].name, "MainComp");
         assert_eq!(parsed.comps[0].width, 1920);
         assert_eq!(parsed.comps[0].height, 1080);
         assert!((parsed.comps[0].fps - 25.0).abs() < 0.01);
         assert_eq!(parsed.comps[0].layers, 2);
         assert_eq!(parsed.footage_count, 1);
-        assert_eq!(parsed.footage_paths, vec![r"D:\Work\shot01.png"]);
+        assert_eq!(parsed.footage_refs[0].fullpath, "D:\\Work\\\u{1F680}\\shot01.png");
+        assert_eq!(parsed.footage_refs[0].ascendcount_base, 2);
     }
 
     #[test]
-    fn non_aep_returns_none() {
-        assert!(parse_aep(b"not an aep file").is_none());
+    fn parses_aepx_xml_project() {
+        let mut cdta = vec![0u8; 204];
+        cdta[140..142].copy_from_slice(&3840u16.to_be_bytes());
+        cdta[142..144].copy_from_slice(&2160u16.to_be_bytes());
+        cdta[156..158].copy_from_slice(&30u16.to_be_bytes());
+        let cdta_hex: String = cdta.iter().map(|b| format!("{b:02x}")).collect();
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<AfterEffectsProject>
+  <Fold>
+    <Item>
+      <idta bdata="0004"/>
+      <string>Shot4K</string>
+      <cdta bdata="{cdta_hex}"/>
+      <Layr/>
+    </Item>
+    <Item>
+      <idta bdata="0007"/>
+      <alas>{{"fullpath":"D:\\Render\\frame_0001.png","target_is_folder":false}}</alas>
+    </Item>
+  </Fold>
+</AfterEffectsProject>"#
+        );
+        let parsed = parse_project(xml.as_bytes()).unwrap();
+        assert_eq!(parsed.comps.len(), 1);
+        assert_eq!(parsed.comps[0].name, "Shot4K");
+        assert_eq!((parsed.comps[0].width, parsed.comps[0].height), (3840, 2160));
+        assert_eq!(parsed.comps[0].layers, 1);
+        assert_eq!(parsed.footage_refs[0].fullpath, r"D:\Render\frame_0001.png");
+    }
+
+    #[test]
+    fn malformed_huge_chunk_size_does_not_overflow_or_hang() {
+        let mut bad = b"RIFX\x00\x00\x00\x10Egg!".to_vec();
+        bad.extend_from_slice(b"LIST\xFF\xFF\xFF\xFFFold");
+        assert!(parse_aep(&bad).is_some());
+        assert!(parse_project(b"not an aep file").is_none());
     }
 }

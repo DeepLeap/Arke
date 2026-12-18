@@ -106,7 +106,7 @@ sevenz-rust2 = { version = "0.25", default-features = false, features = ["ppmd",
 # Thumbnails and previews; same version as gpui so decoded frames can be handed over directly.
 # These are all the formats in the build (gpui's patched copies ask for no others). `ico`: icon
 # files are images to `filetype`, and the preview pane decodes them.
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp", "tiff", "ico"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp", "tiff", "ico", "tga", "hdr", "exr"] }
 # SVG icons of Linux icon themes: the version gpui draws its own SVGs with, so one copy is built
 resvg = { version = "0.46", default-features = false }
 # Thumbnails: JPEGs decoded at 1/2 to 1/8 size in the DCT, so a big photo is never held at full size

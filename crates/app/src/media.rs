@@ -232,6 +232,17 @@ fn has_thumbnail_handler(ext: &str) -> bool {
     false
 }
 
+/// Background-thread variant of [`has_thumbnail_handler`]: returns the cached answer when known,
+/// otherwise queries the OS registry synchronously once and caches it. Never call on the UI thread.
+pub(crate) fn has_thumbnail_handler_sync(ext: &str) -> bool {
+    if let Some(&known) = THUMBNAIL_HANDLERS.lock().known.get(ext) {
+        return known;
+    }
+    let has = crate::platform::sys::has_thumbnail_handler(ext);
+    THUMBNAIL_HANDLERS.lock().known.insert(ext.to_owned(), has);
+    has
+}
+
 /// Starts the thread that finds out for each extension asked about whether Windows has a
 /// thumbnail provider for it (`source`; the registry is never read on the UI thread). `changed`
 /// runs after an answer arrived, so views ask for the thumbnails.
@@ -290,6 +301,15 @@ static ASK_WINDOWS: LazyLock<Mutex<HashSet<FileVersion>>> = LazyLock::new(Mutex:
 fn asks_windows(path: &Path, entry: &Entry) -> bool {
     let files = ASK_WINDOWS.lock();
     // Nearly always empty: asked for every picture in every frame, so the path isn't copied then.
+    !files.is_empty() && files.contains(&(path.to_path_buf(), entry.modified, entry.size))
+}
+
+/// PDF-compatible `.ai` files without an embedded XMP thumbnail: routed to the dedicated PDF
+/// thumbnail loader instead of blocking the local `thumbs` pool.
+static ASK_PDF: LazyLock<Mutex<HashSet<FileVersion>>> = LazyLock::new(Mutex::default);
+
+fn asks_pdf(path: &Path, entry: &Entry) -> bool {
+    let files = ASK_PDF.lock();
     !files.is_empty() && files.contains(&(path.to_path_buf(), entry.modified, entry.size))
 }
 
@@ -570,6 +590,10 @@ impl MediaKey {
     }
 
     /// Key for the file at `path` (whose listing entry is `entry`).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "prioritized media key routing table across all file kinds"
+    )]
     pub(crate) fn at(path: PathBuf, entry: &Entry, thumbnail_px: Option<u32>) -> Option<Self> {
         if entry.is_dir_like() {
             return Self::folder_icon(path, entry);
@@ -587,17 +611,25 @@ impl MediaKey {
                 ..key
             });
         }
-        // A design file's own thumbnail (#365), until it turns out to have none: then its type's
-        // icon, below. Without thumbnails (Details) that icon at once.
+        // A design file's own thumbnail (#365), until it turns out to have none: PDF-compatible
+        // `.ai` falls back to the PDF loader, types with an OS thumbnail provider fall back to the
+        // isolated video/shell loader, and anything else keeps its type icon.
         if let Some(px) = thumbnail_px
             && can_design_thumbnail(entry)
             && !has_no_preview(&path, entry)
         {
+            let kind = if asks_windows(&path, entry) {
+                MediaKind::Video
+            } else if asks_pdf(&path, entry) {
+                MediaKind::Pdf
+            } else {
+                MediaKind::Thumbnail
+            };
             return Some(Self {
                 path,
                 modified: entry.modified,
                 size: entry.size,
-                kind: MediaKind::Thumbnail,
+                kind,
                 px,
             });
         }
@@ -1515,7 +1547,6 @@ impl MediaStore {
         let turns = Arc::new(DiskTurns::new(drive_seeks));
         let thumbs = {
             let fs = Arc::clone(&services.fs);
-            let shell = Arc::clone(&services.shell);
             let turns = Arc::clone(&turns);
             let tx = tx.clone();
             // The renderer GPUI draws SVG pictures with, so a thumbnail looks as the file does.
@@ -1535,19 +1566,19 @@ impl MediaStore {
                 let design = design_file(&ext);
                 let raw = arke_core::raw::is_raw_extension(&ext);
                 let thumb = thumb_cache().load(&key.thumb_key(), || match design {
-                    // Only the part that holds the picture is read, however big the file is;
-                    // fall back to Windows' registered thumbnail provider when none is embedded.
-                    Some(design) => arke_core::thumbs::design_thumbnail(
-                        fs.as_ref(),
-                        &key.path,
-                        design,
-                        key.px.max(1),
-                    )
-                    .or_else(|| {
-                        has_thumbnail_handler(&ext)
-                            .then(|| shell.video_thumbnail(&key.path, key.px.max(1)).ok().flatten())
-                            .flatten()
-                    }),
+                    // Only the part that holds the picture is read, however big the file is.
+                    Some(design) => {
+                        let turn = (design == arke_core::filetype::DesignFile::Photoshop)
+                            .then(|| turns.turn(&key.path))
+                            .flatten();
+                        arke_core::thumbs::design_thumbnail_with_turn(
+                            fs.as_ref(),
+                            &key.path,
+                            design,
+                            key.px.max(1),
+                            turn.as_deref(),
+                        )
+                    }
                     // A camera raw file: the preview it carries (#333), the same way.
                     None if raw => {
                         arke_core::thumbs::raw_thumbnail(fs.as_ref(), &key.path, key.px.max(1))
@@ -1582,7 +1613,22 @@ impl MediaStore {
                         thumb
                     }
                 });
-                if (design.is_some() || raw) && thumb.is_none() {
+                if let Some(design) = design {
+                    if thumb.is_none() {
+                        if design == arke_core::filetype::DesignFile::Illustrator
+                            && key.size <= arke_core::filetype::MAX_PDF_THUMBNAIL_SOURCE
+                            && fs
+                                .read_head(&key.path, 5)
+                                .is_ok_and(|h| h.starts_with(b"%PDF-"))
+                        {
+                            remember(&mut ASK_PDF.lock(), key);
+                        } else if has_thumbnail_handler_sync(&ext) {
+                            remember(&mut ASK_WINDOWS.lock(), key);
+                        } else {
+                            remember_no_preview(key);
+                        }
+                    }
+                } else if raw && thumb.is_none() {
                     remember_no_preview(key);
                 }
                 let _ = tx.send(MediaEvent::Loaded(key.clone(), thumb));
