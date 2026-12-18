@@ -1,7 +1,8 @@
 > [!NOTE]
 > **DeepLeap / YUKE 增强分支（`yuke-design-preview`，基于官方 [Koimsurai/Arke `v0.14.0`](https://github.com/Koimsurai/Arke/releases/tag/v0.14.0)，遵循 GNU AGPL v3 协议）**  
 > 纯 Rust 原生增强 **C4D / PSD / PSB / AI / AE / Blender / EXR / HDR / TGA** 网格缩略图、右侧预览窗格与空格放大，彻底告别第三方外壳插件，连续预览 1.4 GB PSB 与 4K HDR 后整机内存占用仅 ~150 MB。  
-> **[下载 `v0.14.0-yuke`（Windows x64）](https://github.com/DeepLeap/Arke/releases/tag/v0.14.0-yuke)** · **[查看相对 `v0.14.0` 全部改动](https://github.com/DeepLeap/Arke/compare/v0.14.0...yuke-design-preview)** · **[English README](README.md)**
+> **[下载 `v0.14.0-yuke`（Windows x64）](https://github.com/DeepLeap/Arke/releases/tag/v0.14.0-yuke)** · **[查看相对 `v0.14.0` 全部改动](https://github.com/DeepLeap/Arke/compare/v0.14.0...yuke-design-preview)** · **[English README](README.md)**  
+> **与可插件与工具交流 QQ 群**：`979656243`（预览增强版使用反馈、格式兼容与与可其他工具交流）
 
 ### 本分支核心增强
 

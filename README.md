@@ -1,7 +1,8 @@
 > [!NOTE]
 > **DeepLeap / YUKE Fork (`yuke-design-preview`, based on [Koimsurai/Arke `v0.14.0`](https://github.com/Koimsurai/Arke/releases/tag/v0.14.0), GNU AGPL v3)**  
 > Adds native pure-Rust previews & thumbnails for **C4D, PSD/PSB, AI, AE, Blender, EXR, HDR, and TGA** — zero third-party shell codecs, ~150 MB RAM after heavy 1.4 GB PSB / 4K HDR browsing.  
-> **[Download `v0.14.0-yuke` (Windows x64)](https://github.com/DeepLeap/Arke/releases/tag/v0.14.0-yuke)** · **[Full Diff vs `v0.14.0`](https://github.com/DeepLeap/Arke/compare/v0.14.0...yuke-design-preview)** · **[简体中文说明](README.zh-CN.md)**
+> **[Download `v0.14.0-yuke` (Windows x64)](https://github.com/DeepLeap/Arke/releases/tag/v0.14.0-yuke)** · **[Full Diff vs `v0.14.0`](https://github.com/DeepLeap/Arke/compare/v0.14.0...yuke-design-preview)** · **[简体中文说明](README.zh-CN.md)**  
+> **YUKE Plugins & Tools QQ Group (ZH)**: `979656243` (feedback & discussion for this design-preview fork and other YUKE tools)
 
 ### What's Added in This Fork
 
