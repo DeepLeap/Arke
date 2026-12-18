@@ -286,6 +286,11 @@ pub(crate) enum PreviewData {
         render: PdfPage,
     },
     Markdown(arke_core::markdown::Doc),
+    /// Generated Markdown preview with preloaded reference images (e.g. After Effects projects).
+    RichMarkdown {
+        doc: arke_core::markdown::Doc,
+        images: Vec<(String, MdImage)>,
+    },
     Archive(ArchiveListing),
     /// A `.gz` file, with its content's text when that is small text
     Gzip {

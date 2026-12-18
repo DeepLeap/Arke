@@ -1515,6 +1515,7 @@ impl MediaStore {
         let turns = Arc::new(DiskTurns::new(drive_seeks));
         let thumbs = {
             let fs = Arc::clone(&services.fs);
+            let shell = Arc::clone(&services.shell);
             let turns = Arc::clone(&turns);
             let tx = tx.clone();
             // The renderer GPUI draws SVG pictures with, so a thumbnail looks as the file does.
@@ -1534,13 +1535,19 @@ impl MediaStore {
                 let design = design_file(&ext);
                 let raw = arke_core::raw::is_raw_extension(&ext);
                 let thumb = thumb_cache().load(&key.thumb_key(), || match design {
-                    // Only the part that holds the picture is read, however big the file is.
+                    // Only the part that holds the picture is read, however big the file is;
+                    // fall back to Windows' registered thumbnail provider when none is embedded.
                     Some(design) => arke_core::thumbs::design_thumbnail(
                         fs.as_ref(),
                         &key.path,
                         design,
                         key.px.max(1),
-                    ),
+                    )
+                    .or_else(|| {
+                        has_thumbnail_handler(&ext)
+                            .then(|| shell.video_thumbnail(&key.path, key.px.max(1)).ok().flatten())
+                            .flatten()
+                    }),
                     // A camera raw file: the preview it carries (#333), the same way.
                     None if raw => {
                         arke_core::thumbs::raw_thumbnail(fs.as_ref(), &key.path, key.px.max(1))

@@ -41,6 +41,31 @@ pub struct Embedded {
     pub bgr: bool,
 }
 
+/// Decoded RGBA image from a design document's composited image section (e.g. PSD/PSB).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PsdComposite {
+    /// Output preview width in pixels (downscaled to fit `max_side`).
+    pub width: u32,
+    /// Output preview height in pixels (downscaled to fit `max_side`).
+    pub height: u32,
+    /// Original Photoshop document width in pixels.
+    pub doc_width: u32,
+    /// Original Photoshop document height in pixels.
+    pub doc_height: u32,
+    /// Straight-alpha RGBA8 pixels, rows top to bottom.
+    pub rgba: Vec<u8>,
+}
+
+/// Maximum scan range at the start of a `.c4d` file when falling back past the standard offset.
+const MAX_C4D_SCAN: usize = 256 * 1024;
+/// Maximum width or height accepted when decoding a PSD/PSB composited preview.
+const MAX_PSD_DIM: u32 = 65_536;
+/// Above this pixel count, sample one row per output row instead of averaging every source row so
+/// huge gigabyte PSB files still preview in milliseconds.
+const PSD_SAMPLE_THRESHOLD: u64 = 25_000_000;
+/// Maximum byte-count table entries allocated when decoding a PackBits RLE PSD/PSB.
+const MAX_PSD_RLE_ROWS: usize = 4 * 65_536;
+
 /// Reads `len` bytes, or `None` if the stream ends first.
 fn read_vec(r: &mut impl Read, len: usize) -> Option<Vec<u8>> {
     let mut out = Vec::new();
@@ -130,6 +155,367 @@ fn thumbnail_jpeg(data: &[u8]) -> Option<Vec<u8>> {
     let format = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
     let jpeg = data.get(THUMBNAIL_HEADER..)?;
     (format == JPEG_RGB && jpeg.starts_with(&[0xFF, 0xD8])).then(|| jpeg.to_vec())
+}
+
+/// The preview JPEG a Cinema 4D project (`.c4d`) carries near its header; `None` when the file is
+/// not a Cinema 4D scene or contains no recognizable JPEG preview.
+pub fn c4d_thumbnail(r: &mut (impl Read + Seek)) -> Option<Embedded> {
+    let head = read_array::<45>(r)?;
+    // Modern Cinema 4D files (`QC4DC4D6` etc.) store the preview JPEG length as a big-endian u32
+    // at bytes 41..45, immediately followed by the JPEG bytes at offset 45.
+    if &head[..4] == b"QC4D" {
+        let len = u32::from_be_bytes([head[41], head[42], head[43], head[44]]);
+        if (16..=MAX_THUMBNAIL).contains(&len)
+            && let Some(jpeg) = read_vec(r, len as usize)
+            && jpeg.starts_with(&[0xFF, 0xD8, 0xFF])
+        {
+            return Some(Embedded { jpeg, bgr: false });
+        }
+    }
+    // Fallback for older Cinema 4D revisions: verify a C4D signature in the first 16 bytes, then
+    // locate the embedded JPEG preview within the initial header region.
+    find(&head[..16], b"C4D")?;
+    r.seek(SeekFrom::Start(0)).ok()?;
+    let mut scan = Vec::new();
+    r.take(MAX_C4D_SCAN as u64).read_to_end(&mut scan).ok()?;
+    let start = find(&scan, &[0xFF, 0xD8, 0xFF])?;
+    if start >= 4 {
+        let len = u32::from_be_bytes([
+            scan[start - 4],
+            scan[start - 3],
+            scan[start - 2],
+            scan[start - 1],
+        ]);
+        if (16..=MAX_THUMBNAIL).contains(&len) {
+            let end = start.checked_add(len as usize)?;
+            if let Some(slice) = scan.get(start..end) {
+                return Some(Embedded {
+                    jpeg: slice.to_vec(),
+                    bgr: false,
+                });
+            }
+            // The length extends past MAX_C4D_SCAN: read the full JPEG directly from the stream.
+            r.seek(SeekFrom::Start(start as u64)).ok()?;
+            let jpeg = read_vec(r, len as usize)?;
+            return Some(Embedded { jpeg, bgr: false });
+        }
+    }
+    let tail = scan.get(start + 3..)?;
+    let eoi = find(tail, &[0xFF, 0xD9])?;
+    let jpeg = scan.get(start..start + 3 + eoi + 2)?.to_vec();
+    Some(Embedded { jpeg, bgr: false })
+}
+
+fn read_u64(r: &mut impl Read) -> Option<u64> {
+    read_array::<8>(r).map(u64::from_be_bytes)
+}
+
+/// Decodes the flattened composited image at the end of a Photoshop (`.psd` / `.psb`) document,
+/// streaming planar channels directly into an RGBA buffer fitted within `max_side`.
+///
+/// Supports PSD (v1) and PSB (v2), 8-bit and 16-bit depth, Grayscale / RGB / CMYK color modes,
+/// and Raw (0) or PackBits RLE (1) compression. Returns `None` for unsupported modes, 32-bit HDR,
+/// ZIP compression, or files saved without Maximize Compatibility.
+#[expect(clippy::too_many_lines, reason = "planar PSD/PSB decoder handles raw and RLE streaming in one pass")]
+pub fn psd_composite_preview(
+    r: &mut (impl Read + Seek),
+    max_side: u32,
+) -> Option<PsdComposite> {
+    let header = read_array::<26>(r)?;
+    if &header[..4] != b"8BPS" {
+        return None;
+    }
+    let version = u16::from_be_bytes([header[4], header[5]]);
+    if !matches!(version, 1 | 2) {
+        return None;
+    }
+    let channels = usize::from(u16::from_be_bytes([header[12], header[13]]));
+    let doc_height = u32::from_be_bytes([header[14], header[15], header[16], header[17]]);
+    let doc_width = u32::from_be_bytes([header[18], header[19], header[20], header[21]]);
+    let depth = u16::from_be_bytes([header[22], header[23]]);
+    let color_mode = u16::from_be_bytes([header[24], header[25]]);
+
+    if doc_width == 0
+        || doc_height == 0
+        || doc_width > MAX_PSD_DIM
+        || doc_height > MAX_PSD_DIM
+        || !matches!(depth, 8 | 16)
+    {
+        return None;
+    }
+    let needed_channels = match color_mode {
+        // Grayscale
+        1 => 1usize,
+        // RGB
+        3 => 3usize,
+        // CMYK
+        4 => 4usize,
+        _ => return None,
+    };
+    if channels < needed_channels {
+        return None;
+    }
+
+    // Skip Color Mode Data, Image Resources, and Layer & Mask Information sections.
+    let color_mode_len = u64::from(read_u32(r)?);
+    skip(r, color_mode_len)?;
+    let resources_len = u64::from(read_u32(r)?);
+    skip(r, resources_len)?;
+    let layer_mask_len = if version == 2 {
+        read_u64(r)?
+    } else {
+        u64::from(read_u32(r)?)
+    };
+    skip(r, layer_mask_len)?;
+
+    let compression = read_u16(r)?;
+    if !matches!(compression, 0 | 1) {
+        return None;
+    }
+
+    let max_side = max_side.max(1);
+    let (out_w, out_h) = fit_dimensions(doc_width, doc_height, max_side);
+    let bytes_per_sample = usize::from(depth / 8);
+    let row_bytes = (doc_width as usize).checked_mul(bytes_per_sample)?;
+    let height_usize = doc_height as usize;
+    let dst_w = out_w as usize;
+    let dst_h = out_h as usize;
+
+    let mut rgba = vec![255u8; dst_w.checked_mul(dst_h)?.checked_mul(4)?];
+    let sample_only = u64::from(doc_width) * u64::from(doc_height) > PSD_SAMPLE_THRESHOLD;
+
+    if compression == 0 {
+        let data_start = r.stream_position().ok()?;
+        let channel_bytes = (row_bytes as u64).checked_mul(u64::from(doc_height))?;
+        let mut row_buf = vec![0u8; row_bytes];
+        let mut acc = vec![0u64; dst_w];
+        for ch in 0..needed_channels {
+            let ch_offset = data_start.checked_add(channel_bytes.checked_mul(ch as u64)?)?;
+            if sample_only {
+                for oy in 0..dst_h {
+                    let sy = ((oy as u64) * u64::from(doc_height) + u64::from(out_h) / 2)
+                        / u64::from(out_h);
+                    let sy = sy.min(u64::from(doc_height - 1));
+                    let row_off = ch_offset.checked_add(sy.checked_mul(row_bytes as u64)?)?;
+                    r.seek(SeekFrom::Start(row_off)).ok()?;
+                    r.read_exact(&mut row_buf).ok()?;
+                    write_sampled_row(&row_buf, doc_width as usize, bytes_per_sample, dst_w, oy, ch, &mut rgba);
+                }
+            } else {
+                r.seek(SeekFrom::Start(ch_offset)).ok()?;
+                for oy in 0..dst_h {
+                    let (y0, y1) = row_span(oy, dst_h, height_usize);
+                    acc.fill(0);
+                    let rows_in_band = (y1 - y0) as u64;
+                    for _ in y0..y1 {
+                        r.read_exact(&mut row_buf).ok()?;
+                        accumulate_row(&row_buf, doc_width as usize, bytes_per_sample, dst_w, &mut acc);
+                    }
+                    store_accumulated_row(&acc, rows_in_band, doc_width as usize, dst_w, oy, ch, &mut rgba);
+                }
+            }
+        }
+    } else {
+        // PackBits RLE: row byte counts for all channels come first, then channel payloads.
+        let total_rows = channels.checked_mul(height_usize)?;
+        let needed_rows = needed_channels.checked_mul(height_usize)?;
+        if needed_rows > MAX_PSD_RLE_ROWS {
+            return None;
+        }
+        let count_size: u64 = if version == 2 { 4 } else { 2 };
+        let mut counts = Vec::with_capacity(needed_rows);
+        for _ in 0..needed_rows {
+            let c = if version == 2 {
+                read_u32(r)? as usize
+            } else {
+                usize::from(read_u16(r)?)
+            };
+            // Each RLE scanline expands to at most row_bytes; guard against corrupt headers.
+            if c > row_bytes.saturating_mul(2).saturating_add(64) {
+                return None;
+            }
+            counts.push(c);
+        }
+        let skipped_counts = (total_rows - needed_rows) as u64;
+        skip(r, skipped_counts.checked_mul(count_size)?)?;
+
+        let payload_start = r.stream_position().ok()?;
+        let mut row_offsets = Vec::new();
+        if sample_only {
+            row_offsets.reserve(needed_rows);
+            let mut off = payload_start;
+            for &c in &counts {
+                row_offsets.push(off);
+                off = off.checked_add(c as u64)?;
+            }
+        }
+
+        let mut comp_buf = Vec::new();
+        let mut row_buf = vec![0u8; row_bytes];
+        let mut acc = vec![0u64; dst_w];
+        for ch in 0..needed_channels {
+            let base_idx = ch * height_usize;
+            if sample_only {
+                for oy in 0..dst_h {
+                    let sy = (((oy as u64) * u64::from(doc_height) + u64::from(out_h) / 2)
+                        / u64::from(out_h))
+                    .min(u64::from(doc_height - 1)) as usize;
+                    let idx = base_idx + sy;
+                    let c = counts[idx];
+                    r.seek(SeekFrom::Start(row_offsets[idx])).ok()?;
+                    comp_buf.resize(c, 0);
+                    r.read_exact(&mut comp_buf).ok()?;
+                    decode_packbits(&comp_buf, &mut row_buf)?;
+                    write_sampled_row(&row_buf, doc_width as usize, bytes_per_sample, dst_w, oy, ch, &mut rgba);
+                }
+            } else {
+                for oy in 0..dst_h {
+                    let (y0, y1) = row_span(oy, dst_h, height_usize);
+                    acc.fill(0);
+                    let rows_in_band = (y1 - y0) as u64;
+                    for y in y0..y1 {
+                        let c = counts[base_idx + y];
+                        comp_buf.resize(c, 0);
+                        r.read_exact(&mut comp_buf).ok()?;
+                        decode_packbits(&comp_buf, &mut row_buf)?;
+                        accumulate_row(&row_buf, doc_width as usize, bytes_per_sample, dst_w, &mut acc);
+                    }
+                    store_accumulated_row(&acc, rows_in_band, doc_width as usize, dst_w, oy, ch, &mut rgba);
+                }
+            }
+        }
+    }
+
+    match color_mode {
+        1 => {
+            for p in rgba.as_chunks_mut::<4>().0 {
+                p[1] = p[0];
+                p[2] = p[0];
+                p[3] = 255;
+            }
+        }
+        4 => {
+            // Photoshop stores CMYK channels inverted (0 = full ink, 255 = no ink).
+            for p in rgba.as_chunks_mut::<4>().0 {
+                let (c, m, y, k) = (u16::from(p[0]), u16::from(p[1]), u16::from(p[2]), u16::from(p[3]));
+                p[0] = ((c * k) / 255) as u8;
+                p[1] = ((m * k) / 255) as u8;
+                p[2] = ((y * k) / 255) as u8;
+                p[3] = 255;
+            }
+        }
+        _ => {}
+    }
+
+    Some(PsdComposite {
+        width: out_w,
+        height: out_h,
+        doc_width,
+        doc_height,
+        rgba,
+    })
+}
+
+fn fit_dimensions(w: u32, h: u32, max_side: u32) -> (u32, u32) {
+    let long = w.max(h);
+    if long <= max_side {
+        return (w, h);
+    }
+    let out_w = ((u64::from(w) * u64::from(max_side) + u64::from(long) / 2) / u64::from(long))
+        .max(1) as u32;
+    let out_h = ((u64::from(h) * u64::from(max_side) + u64::from(long) / 2) / u64::from(long))
+        .max(1) as u32;
+    (out_w, out_h)
+}
+
+fn row_span(oy: usize, out_h: usize, src_h: usize) -> (usize, usize) {
+    let y0 = oy * src_h / out_h;
+    let y1 = ((oy + 1) * src_h / out_h).max(y0 + 1).min(src_h);
+    (y0, y1)
+}
+
+fn accumulate_row(
+    row: &[u8],
+    src_w: usize,
+    bytes_per_sample: usize,
+    out_w: usize,
+    acc: &mut [u64],
+) {
+    for (ox, slot) in acc.iter_mut().enumerate() {
+        let x0 = ox * src_w / out_w;
+        let x1 = ((ox + 1) * src_w / out_w).max(x0 + 1).min(src_w);
+        let mut sum = 0u64;
+        for x in x0..x1 {
+            // For 16-bit big-endian samples, the high byte at x * 2 is the 8-bit value.
+            sum += u64::from(row[x * bytes_per_sample]);
+        }
+        *slot += sum;
+    }
+}
+
+fn store_accumulated_row(
+    acc: &[u64],
+    rows_in_band: u64,
+    src_w: usize,
+    out_w: usize,
+    oy: usize,
+    ch: usize,
+    rgba: &mut [u8],
+) {
+    let base = oy * out_w * 4 + ch;
+    for (ox, &sum) in acc.iter().enumerate() {
+        let x0 = ox * src_w / out_w;
+        let x1 = ((ox + 1) * src_w / out_w).max(x0 + 1).min(src_w);
+        let denom = rows_in_band * ((x1 - x0) as u64);
+        rgba[base + ox * 4] = ((sum + denom / 2) / denom).min(255) as u8;
+    }
+}
+
+fn write_sampled_row(
+    row: &[u8],
+    src_w: usize,
+    bytes_per_sample: usize,
+    out_w: usize,
+    oy: usize,
+    ch: usize,
+    rgba: &mut [u8],
+) {
+    let base = oy * out_w * 4 + ch;
+    for ox in 0..out_w {
+        let x0 = ox * src_w / out_w;
+        let x1 = ((ox + 1) * src_w / out_w).max(x0 + 1).min(src_w);
+        let mut sum = 0u64;
+        for x in x0..x1 {
+            sum += u64::from(row[x * bytes_per_sample]);
+        }
+        let count = (x1 - x0) as u64;
+        rgba[base + ox * 4] = ((sum + count / 2) / count).min(255) as u8;
+    }
+}
+
+fn decode_packbits(src: &[u8], dst: &mut [u8]) -> Option<()> {
+    let mut si = 0usize;
+    let mut di = 0usize;
+    while di < dst.len() {
+        let n = (*src.get(si)?).cast_signed();
+        si += 1;
+        if n >= 0 {
+            let count = (n as usize) + 1;
+            let chunk = src.get(si..si + count)?;
+            let out = dst.get_mut(di..di + count)?;
+            out.copy_from_slice(chunk);
+            si += count;
+            di += count;
+        } else if n != -128 {
+            let count = (1 - i32::from(n)) as usize;
+            let val = *src.get(si)?;
+            si += 1;
+            let out = dst.get_mut(di..di + count)?;
+            out.fill(val);
+            di += count;
+        }
+    }
+    Some(())
 }
 
 /// The XMP name of a thumbnail's picture (`xmpGImg:image`, the base64 of a JPEG).
@@ -481,5 +867,71 @@ mod tests {
         assert_eq!(base64(b"TW&#10;Fu").as_deref(), Some(&b"Man"[..]));
         assert_eq!(base64(b""), None);
         assert_eq!(base64(b"TW*u"), None);
+    }
+
+    #[test]
+    fn c4d_header_jpeg_is_extracted_at_standard_offset() {
+        let mut bytes = vec![0u8; 45];
+        bytes[..8].copy_from_slice(b"QC4DC4D6");
+        let jpeg = [0xFFu8, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0, 1, 2, 3, 0xFF, 0xD9];
+        bytes[41..45].copy_from_slice(&u32::try_from(jpeg.len()).unwrap().to_be_bytes());
+        bytes.extend_from_slice(&jpeg);
+        bytes.extend_from_slice(&[0xAB; 32]);
+        let found = c4d_thumbnail(&mut Cursor::new(&bytes)).unwrap();
+        assert_eq!(found.jpeg, jpeg);
+        assert!(!found.bgr);
+    }
+
+    #[test]
+    fn psd_composite_decodes_16bit_raw_and_8bit_rle_rgb() {
+        // 2x2 16-bit raw RGB PSD (red pixel, green pixel, blue pixel, white pixel)
+        let mut raw = b"8BPS".to_vec();
+        raw.extend_from_slice(&1u16.to_be_bytes()); // v1
+        raw.extend_from_slice(&[0; 6]);
+        raw.extend_from_slice(&3u16.to_be_bytes()); // 3 channels
+        raw.extend_from_slice(&2u32.to_be_bytes()); // height
+        raw.extend_from_slice(&2u32.to_be_bytes()); // width
+        raw.extend_from_slice(&16u16.to_be_bytes()); // 16-bit
+        raw.extend_from_slice(&3u16.to_be_bytes()); // RGB
+        raw.extend_from_slice(&0u32.to_be_bytes()); // color mode len
+        raw.extend_from_slice(&0u32.to_be_bytes()); // resources len
+        raw.extend_from_slice(&0u32.to_be_bytes()); // layer/mask len
+        raw.extend_from_slice(&0u16.to_be_bytes()); // compression = raw
+        // Channel R: [255, 0, 0, 255], G: [0, 255, 0, 255], B: [0, 0, 255, 255]
+        for ch in [[255u8, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]] {
+            for v in ch {
+                raw.extend_from_slice(&[v, 0x7F]);
+            }
+        }
+        let img = psd_composite_preview(&mut Cursor::new(&raw), 1600).unwrap();
+        assert_eq!((img.width, img.height), (2, 2));
+        assert_eq!((img.doc_width, img.doc_height), (2, 2));
+        assert_eq!(
+            img.rgba,
+            vec![
+                255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255
+            ]
+        );
+
+        // 2x1 8-bit PackBits RLE RGB PSD
+        let mut rle = b"8BPS".to_vec();
+        rle.extend_from_slice(&1u16.to_be_bytes());
+        rle.extend_from_slice(&[0; 6]);
+        rle.extend_from_slice(&3u16.to_be_bytes());
+        rle.extend_from_slice(&1u32.to_be_bytes()); // height
+        rle.extend_from_slice(&2u32.to_be_bytes()); // width
+        rle.extend_from_slice(&8u16.to_be_bytes());
+        rle.extend_from_slice(&3u16.to_be_bytes());
+        rle.extend_from_slice(&0u32.to_be_bytes());
+        rle.extend_from_slice(&0u32.to_be_bytes());
+        rle.extend_from_slice(&0u32.to_be_bytes());
+        rle.extend_from_slice(&1u16.to_be_bytes()); // compression = PackBits RLE
+        // 3 rows (1 per channel), each encoded as [-1 (repeat 2x), value] = 2 bytes
+        for _ in 0..3 {
+            rle.extend_from_slice(&2u16.to_be_bytes());
+        }
+        rle.extend_from_slice(&[0xFF, 10, 0xFF, 20, 0xFF, 30]);
+        let img = psd_composite_preview(&mut Cursor::new(&rle), 1600).unwrap();
+        assert_eq!(img.rgba, vec![10, 20, 30, 255, 10, 20, 30, 255]);
     }
 }

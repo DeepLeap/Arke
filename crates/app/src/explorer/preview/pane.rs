@@ -1022,6 +1022,7 @@ impl PreviewPane {
         scroll: &gpui::ScrollHandle,
         bars: super::office::SheetBars,
         frame_ratio: f32,
+        frame_w: Pixels,
         select: &TextSelect,
     ) -> AnyElement {
         match &preview.body {
@@ -1055,17 +1056,20 @@ impl PreviewPane {
                 .child(preview_icon(preview, crate::theme::scaled_px(64.)))
                 .child(div().text_center().child(gzip_summary(inner)))
                 .into_any_element(),
-            PreviewBody::Markdown(text, images) => div()
-                .id("preview-markdown")
-                .size_full()
-                .overflow_y_scroll()
-                .track_scroll(scroll)
-                .p(theme::s_12())
-                .map(theme::preview_sheet)
-                .child(super::super::markdown_view::markdown(
-                    text, images, false, select,
-                ))
-                .into_any_element(),
+            PreviewBody::Markdown(text, images) => {
+                let pic_w = (frame_w - theme::s_12() * 2.).max(px(40.));
+                div()
+                    .id("preview-markdown")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(scroll)
+                    .p(theme::s_12())
+                    .map(theme::preview_sheet)
+                    .child(super::super::markdown_view::markdown_in_width(
+                        text, images, pic_w, select,
+                    ))
+                    .into_any_element()
+            }
             PreviewBody::Folder { entries, total } => {
                 Self::folder_list(&preview.path, entries, *total, scroll, None)
             }
@@ -1593,8 +1597,11 @@ impl PreviewPane {
         // ratio instead of a fixed height (a fixed 200 px let wide panes push the image over the
         // name).
         let frame_w = self.pane_frame_w();
-        // PDFs get a page-shaped frame from the start, so the layout doesn't jump once it renders.
+        // PDFs, PDF-compatible Illustrator artboards, and After Effects summaries get a
+        // page-shaped frame from the start, so the layout doesn't jump or clip short.
         let paged = known_kind(&preview.path, &preview.entry) == FileKind::Pdf
+            || preview.entry.extension() == "ai"
+            || arke_core::filetype::is_aep_extension(preview.entry.extension())
             || super::office::page_shaped(&preview.entry);
         let blank = matches!(preview.body, PreviewBody::Cloud | PreviewBody::Locked);
         let auto_h = if paged && !blank {
@@ -1720,6 +1727,7 @@ impl PreviewPane {
                                     Rc::clone(&self.previewer.hscrollbar),
                                 ),
                                 f32::from(shown.width) / f32::from(shown.height).max(1.),
+                                shown.width,
                                 &self.previewer.pane_select,
                             );
                             // A single slide with a thumbnail shows the picture.

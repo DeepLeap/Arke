@@ -947,7 +947,12 @@ impl PreviewPane {
                             .map(theme::preview_sheet)
                             .rounded(theme::r_12())
                             .child(super::super::markdown_view::markdown_at(
-                                text, images, true, zoom, select,
+                                text,
+                                images,
+                                true,
+                                zoom,
+                                Some((theme::read_w() * zoom - theme::s_32() * 2.).max(px(120.))),
+                                select,
                             )),
                     )
                     .into_any_element();
@@ -1066,6 +1071,7 @@ impl PreviewPane {
                             Rc::clone(&self.previewer.look_hscrollbar),
                         ),
                         PANE_IMAGE_RATIO,
+                        theme::read_w(),
                         select,
                     ),
                 };
@@ -1293,6 +1299,7 @@ pub(super) fn look_backdrop(preview: &Preview) -> gpui::Rgba {
 /// Kinds Quick Look shows on the darker stage (images, PDF pages, slides).
 pub(super) fn on_stage(entry: &Entry) -> bool {
     matches!(file_kind(entry), FileKind::Image | FileKind::Pdf)
+        || arke_core::filetype::design_file(entry.extension()).is_some()
         || arke_core::office::office_kind(&entry.name)
             == Some(arke_core::office::OfficeKind::Presentation)
 }

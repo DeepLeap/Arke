@@ -16,6 +16,7 @@
     )
 )]
 
+pub mod aep;
 pub mod design;
 pub mod epub;
 pub mod exif;

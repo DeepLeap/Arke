@@ -539,6 +539,8 @@ pub(super) fn shows_pixel_size(path: &Path, entry: &Entry) -> bool {
         && (!arke_core::filetype::is_shell_image_extension(ext)
             || arke_core::filetype::is_jxl_extension(ext))
         && arke_core::filetype::design_file(ext).is_none()
+        && !arke_core::filetype::can_handler_thumbnail(entry)
+        && !arke_core::filetype::is_aep_extension(ext)
 }
 
 /// Media details already read, per file as listed (path, modified, size): moving back to a video
@@ -663,6 +665,7 @@ fn wants_file(kind: FileKind, entry: &Entry) -> bool {
     }
     entry.extension() == "gz"
         || arke_core::filetype::design_file(entry.extension()).is_some()
+        || arke_core::filetype::is_aep_extension(entry.extension())
         || arke_core::filetype::can_raw_thumbnail(entry)
         || arke_core::filetype::can_shell_image_thumbnail(entry)
         || matches!(kind, FileKind::Pdf | FileKind::Video | FileKind::Audio)
@@ -723,14 +726,23 @@ pub(super) fn load(
     if entry.extension() == "gz" {
         return load_gzip(fs, shell, path, entry);
     }
-    // A design file: the thumbnail it carries (#365), as in the icons view. Not on a server,
-    // where opening the file could fetch all of it.
+    // A design file (PSD/PSB, AI, C4D, EPUB): prefer crisp full-resolution previews where
+    // available (PDF artboards for PDF-compatible AI, flattened composite for PSD/PSB, embedded
+    // viewport JPEG for C4D) and fall back to embedded thumbnails or Windows thumbnail providers.
     if let Some(design) = arke_core::filetype::design_file(entry.extension())
         .filter(|_| arke_core::filetype::can_design_thumbnail(entry))
         .filter(|_| !off_disk(path))
     {
-        return arke_core::thumbs::design_thumbnail(fs, path, design, IMAGE_SIDE)
-            .map_or(PreviewData::Nothing, picture_data);
+        return load_design(fs, shell, path, design, pdf_target);
+    }
+    // An After Effects project (`.aep` / `.aet`): show an embedded/system thumbnail if present,
+    // otherwise parse the binary RIFX project tree to show compositions and linked media previews.
+    if arke_core::filetype::is_aep_extension(entry.extension())
+        && entry.size > 0
+        && !entry.is_cloud_placeholder()
+        && !off_disk(path)
+    {
+        return load_aep(fs, shell, path, entry);
     }
     // A camera raw file: the preview it carries (#333), as in the icons view, with the raw
     // file's size and capture info. Not on a server, where opening it could fetch all of it.
@@ -800,8 +812,274 @@ pub(super) fn load(
                 }),
             })
         }
+        _ if arke_core::filetype::can_handler_thumbnail(entry)
+            && !off_disk(path)
+            && crate::platform::sys::has_thumbnail_handler(entry.extension()) =>
+        {
+            shell
+                .video_thumbnail(path, IMAGE_SIDE)
+                .ok()
+                .flatten()
+                .map_or(PreviewData::Nothing, picture_data)
+        }
         _ => PreviewData::Nothing,
     }
+}
+
+/// Previews a design/engineering document (PSD/PSB, AI, C4D, EPUB).
+fn load_design(
+    fs: &dyn Fs,
+    shell: &dyn Shell,
+    path: &Path,
+    design: arke_core::filetype::DesignFile,
+    pdf_target: (u32, u32),
+) -> PreviewData {
+    use arke_core::filetype::DesignFile;
+    match design {
+        DesignFile::Illustrator => {
+            if fs
+                .read_head(path, 5)
+                .is_ok_and(|head| head.starts_with(b"%PDF-"))
+            {
+                let pdf = load_pdf(shell, path, 0, pdf_target);
+                if matches!(pdf, PreviewData::Pdf { .. }) {
+                    return pdf;
+                }
+            }
+            arke_core::thumbs::design_thumbnail(fs, path, design, IMAGE_SIDE)
+                .or_else(|| shell.video_thumbnail(path, IMAGE_SIDE).ok().flatten())
+                .map_or(PreviewData::Nothing, picture_data)
+        }
+        DesignFile::Photoshop => {
+            if let Some(photo) = arke_core::thumbs::psd_preview(fs, path, IMAGE_SIDE) {
+                return photo_data(photo);
+            }
+            arke_core::thumbs::design_thumbnail(fs, path, design, IMAGE_SIDE)
+                .or_else(|| shell.video_thumbnail(path, IMAGE_SIDE).ok().flatten())
+                .map_or(PreviewData::Nothing, picture_data)
+        }
+        DesignFile::Cinema4D => arke_core::thumbs::design_thumbnail(fs, path, design, IMAGE_SIDE)
+            .or_else(|| shell.video_thumbnail(path, IMAGE_SIDE).ok().flatten())
+            .map_or(PreviewData::Nothing, picture_data),
+        DesignFile::Epub => arke_core::thumbs::design_thumbnail(fs, path, design, IMAGE_SIDE)
+            .map_or(PreviewData::Nothing, picture_data),
+    }
+}
+
+/// Previews an After Effects binary project (`.aep` / `.aet`): uses an embedded or shell-provided
+/// thumbnail if one exists, otherwise renders a structured project overview with compositions and
+/// up to two local linked-footage reference thumbnails.
+fn load_aep(fs: &dyn Fs, shell: &dyn Shell, path: &Path, entry: &Entry) -> PreviewData {
+    use std::fmt::Write as _;
+
+    if let Some(pic) = shell.video_thumbnail(path, IMAGE_SIDE).ok().flatten() {
+        return picture_data(pic);
+    }
+    if let Ok(head) = fs.read_head(path, arke_core::thumbs::DESIGN_HEAD)
+        && let Some(embedded) = arke_core::design::xmp_thumbnail(&head)
+        && let Ok(thumb) = arke_core::thumbs::decode_thumbnail(&embedded.jpeg, IMAGE_SIDE)
+    {
+        return picture_data(thumb);
+    }
+    if entry.size > arke_core::aep::MAX_AEP_BYTES {
+        return PreviewData::Nothing;
+    }
+    let Ok(bytes) = fs.read(path, arke_core::aep::MAX_AEP_BYTES) else {
+        return PreviewData::Nothing;
+    };
+    let Some(summary) = arke_core::aep::parse_aep(&bytes) else {
+        return PreviewData::Nothing;
+    };
+
+    let mut images = Vec::new();
+    let mut ref_label = None;
+    for raw_path in &summary.footage_paths {
+        if let Some((label, img)) = load_aep_reference_image(fs, shell, Path::new(raw_path)) {
+            ref_label = Some(label);
+            images.push(("aep-ref-0".to_owned(), img));
+            break;
+        }
+    }
+
+    let mut md = String::new();
+    if let Some(label) = &ref_label {
+        let _ = writeln!(md, "![{label}](aep-ref-0)\n");
+    }
+    let _ = write!(
+        md,
+        "**AE 工程** · {} 合成 · {} 素材",
+        summary.comps.len(),
+        summary.footage_count
+    );
+    if let Some(ocio) = &summary.ocio_config {
+        let _ = write!(md, " · `{ocio}`");
+    }
+    md.push_str("\n\n");
+
+    if !summary.comps.is_empty() {
+        let mut comps = summary.comps.clone();
+        comps.sort_by(|a, b| b.layers.cmp(&a.layers));
+        for comp in comps.iter().take(30) {
+            let dims = if comp.width > 0 && comp.height > 0 {
+                format!("{}×{}", comp.width, comp.height)
+            } else {
+                "未知尺寸".to_owned()
+            };
+            let fps = if comp.fps > 0.0 {
+                if (comp.fps - comp.fps.round()).abs() < 0.01 {
+                    format!("{}fps", comp.fps.round() as u32)
+                } else {
+                    format!("{:.2}fps", comp.fps)
+                }
+            } else {
+                String::new()
+            };
+            if fps.is_empty() {
+                let _ = writeln!(md, "- **{}** · {} · {}层", comp.name, dims, comp.layers);
+            } else {
+                let _ = writeln!(
+                    md,
+                    "- **{}** · {} · {} · {}层",
+                    comp.name, dims, fps, comp.layers
+                );
+            }
+        }
+        if comps.len() > 30 {
+            let _ = writeln!(md, "- … 另有 {} 个合成", comps.len() - 30);
+        }
+        md.push('\n');
+    }
+
+    if let Some(label) = &ref_label {
+        let _ = writeln!(md, "> 顶部参考图取自关联素材 `{label}`（AE 工程本身不内嵌画面帧）。\n");
+    }
+
+    if !summary.footage_paths.is_empty() {
+        md.push_str("### 关联素材\n\n");
+        for fp in summary.footage_paths.iter().take(20) {
+            let _ = writeln!(md, "- `{fp}`");
+        }
+        if summary.footage_paths.len() > 20 {
+            let _ = writeln!(md, "- … 另有 {} 条素材路径", summary.footage_paths.len() - 20);
+        }
+    }
+
+    let placeholder = t!("preview.md_image");
+    let doc = arke_core::markdown::parse_with(&markdown_lines(&md), &placeholder);
+    PreviewData::RichMarkdown { doc, images }
+}
+
+/// Resolves one local linked footage path (or first frame inside a linked sequence directory) from
+/// an After Effects project into a preview thumbnail.
+fn load_aep_reference_image(
+    fs: &dyn Fs,
+    shell: &dyn Shell,
+    candidate: &Path,
+) -> Option<(String, MdImage)> {
+    if arke_core::fs::is_network_path(candidate) || off_disk(candidate) {
+        return None;
+    }
+    let meta = std::fs::metadata(candidate).ok()?;
+    let target = if meta.is_dir() {
+        find_first_visual_in_dir(candidate)?
+    } else if meta.is_file() {
+        candidate.to_path_buf()
+    } else {
+        return None;
+    };
+    let ext = target
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)?;
+    let thumb = match ext.as_str() {
+        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "tif" | "tiff" | "gif" => {
+            let bytes = fs
+                .read(&target, arke_core::filetype::MAX_THUMBNAIL_SOURCE)
+                .ok()?;
+            arke_core::thumbs::decode_photo(&bytes, MD_IMAGE_SIDE)
+                .ok()
+                .map(|photo| photo.image)?
+        }
+        "psd" | "psb" => arke_core::thumbs::psd_preview(fs, &target, MD_IMAGE_SIDE)
+            .map(|p| p.image)
+            .or_else(|| {
+                arke_core::thumbs::design_thumbnail(
+                    fs,
+                    &target,
+                    arke_core::filetype::DesignFile::Photoshop,
+                    MD_IMAGE_SIDE,
+                )
+            })?,
+        "c4d" => arke_core::thumbs::design_thumbnail(
+            fs,
+            &target,
+            arke_core::filetype::DesignFile::Cinema4D,
+            MD_IMAGE_SIDE,
+        )?,
+        "mp4" | "mov" | "mkv" | "avi" | "webm" => {
+            shell.video_thumbnail(&target, MD_IMAGE_SIDE).ok().flatten()?
+        }
+        _ => return None,
+    };
+    let (width, height) = (thumb.width, thumb.height);
+    let image = crate::media::to_render_image(thumb)?;
+    let label = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("关联素材")
+        .to_owned();
+    Some((
+        label,
+        MdImage {
+            image,
+            width,
+            height,
+        },
+    ))
+}
+
+fn find_first_visual_in_dir(dir: &Path) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut matches: Vec<(bool, u64, PathBuf)> = entries
+        .take(96)
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            let p = e.path();
+            let ext = p.extension()?.to_str()?.to_ascii_lowercase();
+            if !matches!(
+                ext.as_str(),
+                "png" | "jpg" | "jpeg" | "webp" | "bmp" | "tif" | "tiff"
+            ) {
+                return None;
+            }
+            let stem = p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let is_aux_pass = [
+                "shadow", "mask", "matte", "alpha", "depth", "crypto", "puzzle", "对象", "材质",
+            ]
+            .iter()
+            .any(|kw| stem.contains(kw));
+            let size = e.metadata().ok().map_or(0, |m| m.len());
+            Some((is_aux_pass, size, p))
+        })
+        .collect();
+    // Prefer beauty renders over utility passes (shadow/mask/object-buffer), then pick middle frame.
+    let beauty: Vec<PathBuf> = matches
+        .iter()
+        .filter(|(aux, _, _)| !*aux)
+        .map(|(_, _, p)| p.clone())
+        .collect();
+    let mut pool = if beauty.is_empty() {
+        matches.drain(..).map(|(_, _, p)| p).collect::<Vec<_>>()
+    } else {
+        beauty
+    };
+    pool.sort();
+    let mid = pool.len() / 2;
+    pool.into_iter().nth(mid)
 }
 
 /// Cases of [`note_decoding`] already logged in this run.
@@ -921,7 +1199,7 @@ impl PreviewPane {
         let show_hidden = self.props.show_hidden;
         let sort = self.props.sort;
         let target = entry.clone();
-        if file_kind(&entry) == FileKind::Pdf
+        if (file_kind(&entry) == FileKind::Pdf || entry.extension() == "ai")
             && !entry.is_cloud_placeholder()
             && let Some(render) = self
                 .previewer
@@ -1174,6 +1452,11 @@ impl PreviewPane {
                 | PreviewData::Slides {
                     thumb: Some(image), ..
                 } => crate::media::drop_image_later(image, cx),
+                PreviewData::RichMarkdown { images, .. } => {
+                    for (_, picture) in images {
+                        crate::media::drop_image_later(picture.image, cx);
+                    }
+                }
                 _ => {}
             }
             return;
@@ -1251,6 +1534,10 @@ impl PreviewPane {
                 PreviewData::Markdown(doc) => {
                     PreviewBody::Markdown(Arc::new(doc), MdImages::default())
                 }
+                PreviewData::RichMarkdown { doc, images } => PreviewBody::Markdown(
+                    Arc::new(doc),
+                    Arc::new(images.into_iter().collect()),
+                ),
                 PreviewData::Archive(listing) => PreviewBody::Archive(Arc::new(listing)),
                 PreviewData::Folder { entries, total } => PreviewBody::Folder {
                     entries: Arc::new(entries),

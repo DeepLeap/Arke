@@ -423,10 +423,12 @@ pub fn can_audio_thumbnail(entry: &Entry) -> bool {
 /// asking Windows' thumbnail handlers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DesignFile {
-    /// Photoshop (`.psd`, `.psb`): the thumbnail among its image resources.
+    /// Photoshop (`.psd`, `.psb`): the thumbnail among its image resources, or its flattened image.
     Photoshop,
-    /// Illustrator (`.ai`): the thumbnail in its XMP metadata.
+    /// Illustrator (`.ai`): the thumbnail in its XMP metadata (or PDF-compatible artboards).
     Illustrator,
+    /// Cinema 4D (`.c4d`): the viewport preview JPEG embedded near the scene header.
+    Cinema4D,
     /// EPUB book (`.epub`): its cover image, named in the package file (#748).
     Epub,
 }
@@ -436,9 +438,15 @@ pub fn design_file(ext: &str) -> Option<DesignFile> {
     match ext {
         "psd" | "psb" => Some(DesignFile::Photoshop),
         "ai" => Some(DesignFile::Illustrator),
+        "c4d" => Some(DesignFile::Cinema4D),
         "epub" => Some(DesignFile::Epub),
         _ => None,
     }
+}
+
+/// Whether `ext` (lowercase) is an After Effects binary project file (`.aep`, `.aet`).
+pub fn is_aep_extension(ext: &str) -> bool {
+    matches!(ext, "aep" | "aet")
 }
 
 /// Design files get the thumbnail they carry: only the part of the file that holds it is read, so

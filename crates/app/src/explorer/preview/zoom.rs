@@ -273,9 +273,10 @@ impl PreviewPane {
                     let _ = tx.send(AppEvent::ZoomImage { generation, image });
                     return;
                 }
-                // A camera raw file shows the preview it carries (#333), as big as it is.
-                let raw = arke_core::raw::is_raw_extension(&extension);
-                let photo = if raw {
+                // A Photoshop file decodes its flattened composite up to `ZOOM_SIDE`.
+                let photo = if matches!(extension.as_str(), "psd" | "psb") {
+                    arke_core::thumbs::psd_preview(fs.as_ref(), &path, ZOOM_SIDE)
+                } else if arke_core::raw::is_raw_extension(&extension) {
                     arke_core::thumbs::raw_photo(fs.as_ref(), &path, ZOOM_SIDE)
                 } else {
                     fs.read(&path, arke_core::filetype::MAX_THUMBNAIL_SOURCE)

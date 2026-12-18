@@ -19,13 +19,25 @@ use crate::theme::{self, UiFont as _};
 
 /// One Markdown document, with the pictures read from its folder (#554), its text selectable on
 /// `select`'s surface. `large` is Quick Look: bigger text and more room between blocks.
+#[expect(dead_code, reason = "kept for callers without a known pane width")]
 pub(super) fn markdown(
     doc: &Doc,
     images: &MdImages,
     large: bool,
     select: &TextSelect,
 ) -> AnyElement {
-    markdown_at(doc, images, large, 1., select)
+    markdown_at(doc, images, large, 1., None, select)
+}
+
+/// [`markdown`] inside the side preview pane, capping embedded pictures to `max_picture_w` so
+/// images inside a scrollable sheet keep an explicit height and never collapse or push text off.
+pub(super) fn markdown_in_width(
+    doc: &Doc,
+    images: &MdImages,
+    max_picture_w: gpui::Pixels,
+    select: &TextSelect,
+) -> AnyElement {
+    markdown_at(doc, images, false, 1., Some(max_picture_w), select)
 }
 
 /// [`markdown`] with its text scaled by `zoom` (Quick Look's Ctrl+wheel).
@@ -34,12 +46,14 @@ pub(super) fn markdown_at(
     images: &MdImages,
     large: bool,
     zoom: f32,
+    max_picture_w: Option<gpui::Pixels>,
     select: &TextSelect,
 ) -> AnyElement {
     let layout = Layout {
         images,
         large,
         zoom,
+        max_picture_w,
         body: if large {
             theme::fs_15()
         } else {
@@ -49,6 +63,7 @@ pub(super) fn markdown_at(
         select,
     };
     div()
+        .w_full()
         .flex()
         .flex_col()
         .gap(layout.block_gap())
@@ -81,6 +96,8 @@ struct Layout<'a> {
     large: bool,
     /// Text scale; `body` already includes it
     zoom: f32,
+    /// Maximum width available to embedded pictures in logical pixels, when known.
+    max_picture_w: Option<gpui::Pixels>,
     body: gpui::Pixels,
     /// Ids for text with links (each needs its own).
     next_id: Cell<usize>,
@@ -318,6 +335,7 @@ impl Layout<'_> {
             parts.push(self.text_plain(&after, weight, tone));
         }
         div()
+            .w_full()
             .flex()
             .gap(theme::s_8())
             .when(only_pictures, |d| d.flex_row().flex_wrap().items_start())
@@ -329,6 +347,23 @@ impl Layout<'_> {
     /// A picture at its own size, at most as wide as the page.
     fn picture(&self, picture: &MdImage) -> AnyElement {
         let ratio = picture.width as f32 / (picture.height as f32).max(1.);
+        if let Some(cap_w) = self.max_picture_w {
+            let draw_w = (px(picture.width as f32) * self.zoom).min(cap_w).max(px(1.));
+            let draw_h = (draw_w / ratio.max(0.1)).max(px(1.));
+            return div()
+                .w(draw_w)
+                .h(draw_h)
+                .flex_none()
+                .rounded(theme::r_4())
+                .overflow_hidden()
+                .child(
+                    img(Arc::clone(&picture.image))
+                        .w(draw_w)
+                        .h(draw_h)
+                        .object_fit(ObjectFit::Contain),
+                )
+                .into_any_element();
+        }
         div()
             .w_full()
             .max_w(px(picture.width as f32) * self.zoom)

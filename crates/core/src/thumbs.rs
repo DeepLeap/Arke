@@ -565,7 +565,14 @@ pub fn design_thumbnail(
     let embedded = match design {
         crate::filetype::DesignFile::Photoshop => {
             let mut reader = fs.open(path).ok()?;
-            crate::design::psd_thumbnail(&mut reader)?
+            match crate::design::psd_thumbnail(&mut reader) {
+                Some(thumb) => thumb,
+                None => return psd_preview(fs, path, max_side).map(|photo| photo.image),
+            }
+        }
+        crate::filetype::DesignFile::Cinema4D => {
+            let mut reader = fs.open(path).ok()?;
+            crate::design::c4d_thumbnail(&mut reader)?
         }
         crate::filetype::DesignFile::Epub => crate::epub::epub_cover(fs.open(path).ok()?)?,
         crate::filetype::DesignFile::Illustrator => {
@@ -573,6 +580,29 @@ pub fn design_thumbnail(
         }
     };
     embedded_thumbnail(&embedded, max_side)
+}
+
+/// High-resolution preview of a Photoshop document (`.psd` / `.psb`) decoded directly from its
+/// flattened image data section, fitted within `max_side`, with the document's true pixel
+/// dimensions. Background thread.
+pub fn psd_preview(
+    fs: &dyn crate::Fs,
+    path: &std::path::Path,
+    max_side: u32,
+) -> Option<Photo> {
+    let file = fs.open(path).ok()?;
+    let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
+    let composite = crate::design::psd_composite_preview(&mut reader, max_side)?;
+    Some(Photo {
+        image: Thumbnail {
+            width: composite.width,
+            height: composite.height,
+            rgba: composite.rgba,
+        },
+        width: composite.doc_width,
+        height: composite.doc_height,
+        info: None,
+    })
 }
 
 /// A camera raw file's own preview (#333) as a photo for the preview pane and Quick Look: the
