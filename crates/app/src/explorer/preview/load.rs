@@ -865,7 +865,21 @@ fn load_design(
             if let Some(photo) = arke_core::thumbs::psd_preview_or_thumb(fs, path, IMAGE_SIDE) {
                 return photo_data(photo);
             }
-            shell_fallback().map_or(PreviewData::Nothing, picture_data)
+            let Some(thumb) = shell_fallback() else {
+                return PreviewData::Nothing;
+            };
+            let Ok(mut file) = fs.open(path) else {
+                return PreviewData::Nothing;
+            };
+            let Some((width, height)) = arke_core::design::psd_dimensions(&mut *file) else {
+                return PreviewData::Nothing;
+            };
+            photo_data(arke_core::thumbs::Photo {
+                image: thumb,
+                width,
+                height,
+                info: None,
+            })
         }
         DesignFile::Cinema4D | DesignFile::Blender => {
             arke_core::thumbs::design_thumbnail(fs, path, design, IMAGE_SIDE)

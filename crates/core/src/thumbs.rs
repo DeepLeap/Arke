@@ -176,16 +176,19 @@ pub fn load_image(bytes: &[u8], format: ImageFormat) -> image::ImageResult<Dynam
 }
 
 /// A cursor file (`.cur`) has the layout of an icon file (`.ico`); only the type field in the
-/// header differs (2 against 1), and the `image` crate's ICO decoder wants 1. A cursor gets a copy
-/// with the type changed; anything else is borrowed as it is, so other formats pay nothing.
+/// header differs (2 against 1), and the `image` crate's ICO decoder wants 1. Uncompressed
+/// true-color TGA files also start with `[0, 0, 2, 0]` (with zero color-map count at bytes 4..6),
+/// so only rewrite when `idCount >= 1` and the header directory fits inside `bytes`.
 fn cur_as_ico(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
-    if bytes.len() > 6 && bytes[..4] == [0, 0, 2, 0] {
-        let mut ico = bytes.to_vec();
-        ico[2] = 1;
-        std::borrow::Cow::Owned(ico)
-    } else {
-        std::borrow::Cow::Borrowed(bytes)
+    if bytes.len() >= 22 && bytes[..4] == [0, 0, 2, 0] {
+        let count = usize::from(u16::from_le_bytes([bytes[4], bytes[5]]));
+        if count > 0 && 6usize.saturating_add(count.saturating_mul(16)) <= bytes.len() {
+            let mut ico = bytes.to_vec();
+            ico[2] = 1;
+            return std::borrow::Cow::Owned(ico);
+        }
     }
+    std::borrow::Cow::Borrowed(bytes)
 }
 
 /// Like [`decode_thumbnail`], plus original size and capture info for the preview pane.
@@ -196,6 +199,44 @@ fn cur_as_ico(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
 /// other such decodes (thumbnail threads run side by side).
 pub fn decode_photo(bytes: &[u8], max_side: u32) -> Result<Photo, DecodeError> {
     decode_photo_with(bytes, max_side, None)
+}
+
+/// Truevision TGA has no magic signature, so `ImageReader::with_guessed_format` cannot recognize
+/// it from bytes alone; validate the 18-byte TGA header strictly before hinting `ImageFormat::Tga`.
+fn looks_like_tga(bytes: &[u8]) -> bool {
+    if bytes.len() < 18 {
+        return false;
+    }
+    let id_len = usize::from(bytes[0]);
+    let color_map_type = bytes[1];
+    let image_type = bytes[2];
+    let cm_len = u16::from_le_bytes([bytes[5], bytes[6]]);
+    let cm_entry_bits = bytes[7];
+    let width = u16::from_le_bytes([bytes[12], bytes[13]]);
+    let height = u16::from_le_bytes([bytes[14], bytes[15]]);
+    let pixel_depth = bytes[16];
+    let descriptor = bytes[17];
+
+    if color_map_type > 1 || width == 0 || height == 0 || (descriptor & 0xC0) != 0 {
+        return false;
+    }
+    if 18usize.saturating_add(id_len) > bytes.len() {
+        return false;
+    }
+    match image_type {
+        // Color-mapped (uncompressed / RLE)
+        1 | 9 => {
+            color_map_type == 1
+                && cm_len > 0
+                && matches!(cm_entry_bits, 15 | 16 | 24 | 32)
+                && matches!(pixel_depth, 8 | 16)
+        }
+        // True-color (uncompressed / RLE)
+        2 | 10 => matches!(pixel_depth, 15 | 16 | 24 | 32),
+        // Grayscale (uncompressed / RLE)
+        3 | 11 => matches!(pixel_depth, 8 | 16),
+        _ => false,
+    }
 }
 
 /// [`decode_photo`], turned by `fallback` (an EXIF orientation, 1 to 8) when the picture doesn't
@@ -210,6 +251,9 @@ pub fn decode_photo_with(
     let mut reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|source| DecodeError::Sniff { source })?;
+    if reader.format().is_none() && looks_like_tga(bytes) {
+        reader.set_format(ImageFormat::Tga);
+    }
     let format = reader.format();
     let mut limits = Limits::default();
     limits.max_alloc = Some(MAX_DECODE_ALLOC);
@@ -1763,5 +1807,28 @@ mod tests {
             counters.PeakPagefileUsage as u64,
             counters.PagefileUsage as u64,
         )
+    }
+
+    #[test]
+    fn decodes_tga_without_extension_hint() {
+        // Uncompressed 2x2 32-bit BGRA TGA, top-left origin (descriptor = 0x28: top-left + 8-bit alpha).
+        let mut tga = vec![0u8; 18];
+        tga[2] = 2; // true-color uncompressed
+        tga[12..14].copy_from_slice(&2u16.to_le_bytes());
+        tga[14..16].copy_from_slice(&2u16.to_le_bytes());
+        tga[16] = 32;
+        tga[17] = 0x28;
+        // 4 pixels in BGRA: Red, Green, Blue, White
+        tga.extend_from_slice(&[
+            0, 0, 255, 255, // (0,0) red
+            0, 255, 0, 255, // (1,0) green
+            255, 0, 0, 255, // (0,1) blue
+            255, 255, 255, 255, // (1,1) white
+        ]);
+        let photo = decode_photo(&tga, 256).expect("TGA bytes should decode cleanly");
+        assert_eq!((photo.width, photo.height), (2, 2));
+        assert_eq!(&photo.image.rgba[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&photo.image.rgba[4..8], &[0, 255, 0, 255]);
+        assert!(!looks_like_tga(b"plain ASCII text file content!!"));
     }
 }

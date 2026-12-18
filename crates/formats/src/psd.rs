@@ -55,8 +55,9 @@ pub struct PsdComposite {
 }
 
 /// Reads the true `(width, height)` pixel dimensions from a PSD/PSB 26-byte header.
-pub fn psd_dimensions(r: &mut impl Read) -> Option<(u32, u32)> {
-    let header = read_array::<26>(r)?;
+pub fn psd_dimensions<R: Read + ?Sized>(r: &mut R) -> Option<(u32, u32)> {
+    let mut header = [0u8; 26];
+    r.read_exact(&mut header).ok()?;
     if &header[..4] != b"8BPS" || !matches!(u16::from_be_bytes([header[4], header[5]]), 1 | 2) {
         return None;
     }
@@ -158,12 +159,6 @@ impl<'a, R: BufRead + Seek> ForwardCursor<'a, R> {
         let delta = target.checked_sub(self.pos)?;
         self.skip(delta)
     }
-}
-
-fn read_array<const N: usize>(r: &mut impl Read) -> Option<[u8; N]> {
-    let mut out = [0u8; N];
-    r.read_exact(&mut out).ok()?;
-    Some(out)
 }
 
 #[derive(Default)]
@@ -597,7 +592,7 @@ pub fn psd_composite_preview<R: BufRead + Seek>(
                     for _ in y0..y1 {
                         zdec.read_exact(&mut raw_row).ok()?;
                         let row_slice = if predicted {
-                            unpredict_row(&raw_row, &mut decoded_row, src_w, depth);
+                            unpredict_row(&mut raw_row, &mut decoded_row, src_w, depth);
                             &decoded_row
                         } else {
                             &raw_row
@@ -629,29 +624,49 @@ pub fn psd_composite_preview<R: BufRead + Seek>(
         for i in 0..pixel_count {
             let base = i * needed_channels;
             let dst = i * 4;
+            let a_f = if has_transparency {
+                out_f32[base + color_channels].clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
             let alpha = if has_transparency {
-                (out_f32[base + color_channels].clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+                (a_f * 255.0 + 0.5) as u8
             } else {
                 255
             };
+            // Photoshop composites 32-bit merged data over white (1.0) in linear float space;
+            // undo white matte linearly BEFORE nonlinear ACES Filmic + sRGB tone mapping.
+            let unpremul = |c: f32| -> f32 {
+                if !has_transparency {
+                    c
+                } else if a_f <= 1e-5 {
+                    0.0
+                } else {
+                    ((c - (1.0 - a_f)) / a_f).max(0.0)
+                }
+            };
             let [r, g, b] = match color_mode {
                 1 | 8 => {
-                    let v = tone_map_channel(out_f32[base]);
+                    let v = tone_map_channel(unpremul(out_f32[base]));
                     [v, v, v]
                 }
-                3 => hdr_rgb_to_srgb8(out_f32[base], out_f32[base + 1], out_f32[base + 2]),
+                3 => hdr_rgb_to_srgb8(
+                    unpremul(out_f32[base]),
+                    unpremul(out_f32[base + 1]),
+                    unpremul(out_f32[base + 2]),
+                ),
                 9 => {
                     let l = (out_f32[base] * 100.0).clamp(0.0, 100.0);
                     let a = out_f32[base + 1];
                     let bv = out_f32[base + 2];
-                    lab_to_srgb(l, a, bv)
+                    let rgb = lab_to_srgb(l, a, bv);
+                    if has_transparency {
+                        unpremultiply_white(rgb, alpha)
+                    } else {
+                        rgb
+                    }
                 }
                 _ => return None,
-            };
-            let [r, g, b] = if has_transparency {
-                unpremultiply_white([r, g, b], alpha)
-            } else {
-                [r, g, b]
             };
             rgba[dst] = r;
             rgba[dst + 1] = g;
@@ -776,8 +791,8 @@ fn lab_to_srgb(l: f32, a: f32, b: f32) -> [u8; 3] {
     })
 }
 
-/// Reverses PSD ZIP-with-prediction (compression = 3) for one scanline.
-fn unpredict_row(src: &[u8], dst: &mut [u8], src_w: usize, depth: u16) {
+/// Reverses PSD ZIP-with-prediction (compression = 3) for one scanline without heap allocation.
+fn unpredict_row(src: &mut [u8], dst: &mut [u8], src_w: usize, depth: u16) {
     match depth {
         8 => {
             let mut acc = 0u8;
@@ -798,20 +813,19 @@ fn unpredict_row(src: &[u8], dst: &mut [u8], src_w: usize, depth: u16) {
             }
         }
         32 => {
-            // TIFF Predictor 3: horizontal byte delta across entire scanline, then 4 byte planes
-            // `[b0..][b1..][b2..][b3..]` interleaved back into big-endian f32 values.
-            let mut tmp = vec![0u8; src.len()];
+            // TIFF Predictor 3: horizontal byte delta across entire scanline in-place on `src`,
+            // then de-interleave 4 byte planes `[b0..][b1..][b2..][b3..]` into big-endian f32.
             let mut acc = 0u8;
-            for (t, &s) in tmp.iter_mut().zip(src.iter()) {
-                acc = acc.wrapping_add(s);
-                *t = acc;
+            for byte in src.iter_mut() {
+                acc = acc.wrapping_add(*byte);
+                *byte = acc;
             }
             for x in 0..src_w {
                 let off = x * 4;
-                dst[off] = tmp[x];
-                dst[off + 1] = tmp[src_w + x];
-                dst[off + 2] = tmp[src_w * 2 + x];
-                dst[off + 3] = tmp[src_w * 3 + x];
+                dst[off] = src[x];
+                dst[off + 1] = src[src_w + x];
+                dst[off + 2] = src[src_w * 2 + x];
+                dst[off + 3] = src[src_w * 3 + x];
             }
         }
         _ => dst.copy_from_slice(src),
@@ -1088,5 +1102,38 @@ mod tests {
         let mut ri = BufReader::new(Cursor::new(psdi));
         let imgi = psd_composite_preview(&mut ri, 1600).unwrap();
         assert_eq!(imgi.rgba, vec![40, 120, 200, 255, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn unpremultiplies_32bit_hdr_transparent_shadow_in_linear_space() {
+        // Two 32-bit RGBA pixels over white matte (layer_count = -1), ZIP+Predictor (comp = 3):
+        // px0: pure black shadow (0,0,0) at A=0.5 -> stored linear (0.5, 0.5, 0.5, 0.5)
+        // px1: HDR red glow (4.0,0,0) at A=0.5 -> stored linear (2.5, 0.5, 0.5, 0.5)
+        let planes: [[f32; 2]; 4] = [[0.5, 2.5], [0.5, 0.5], [0.5, 0.5], [0.5, 0.5]];
+        let mut raw_pred = Vec::new();
+        for ch in planes {
+            let b0 = ch[0].to_be_bytes();
+            let b1 = ch[1].to_be_bytes();
+            let interleaved = [b0[0], b1[0], b0[1], b1[1], b0[2], b1[2], b0[3], b1[3]];
+            let mut prev = 0u8;
+            for b in interleaved {
+                raw_pred.push(b.wrapping_sub(prev));
+                prev = b;
+            }
+        }
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(&raw_pred).unwrap();
+        let zdata = enc.finish().unwrap();
+
+        let psd = build_psd(2, 1, 4, 32, 3, &[], &[], Some(-1), 3, &zdata);
+        let mut r = BufReader::new(Cursor::new(psd));
+        let img = psd_composite_preview(&mut r, 1600).unwrap();
+        // px0 must stay true black [0, 0, 0, 128], never washed-out light gray [157, 157, 157, 128].
+        assert_eq!(&img.rgba[0..4], &[0, 0, 0, 128]);
+        // px1 must stay pure saturated HDR red with zero green/blue white-matte halo.
+        assert!(img.rgba[4] >= 220, "bright red: {}", img.rgba[4]);
+        assert_eq!(img.rgba[5], 0);
+        assert_eq!(img.rgba[6], 0);
+        assert_eq!(img.rgba[7], 128);
     }
 }

@@ -1709,8 +1709,17 @@ impl MediaStore {
                     return;
                 }
                 if thumb.is_none() {
-                    // The renderer can't open it; a PDF program's thumbnail provider may (#751).
-                    remember(&mut ASK_WINDOWS.lock(), key);
+                    let ext = key
+                        .path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map_or_else(String::new, str::to_ascii_lowercase);
+                    if design_file(&ext).is_some() && !has_thumbnail_handler_sync(&ext) {
+                        remember_no_preview(key);
+                    } else {
+                        // The renderer can't open it; a PDF program's thumbnail provider may (#751).
+                        remember(&mut ASK_WINDOWS.lock(), key);
+                    }
                 }
                 let _ = tx.send(MediaEvent::Loaded(key.clone(), thumb));
             })

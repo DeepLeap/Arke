@@ -129,16 +129,32 @@ pub fn parse_aepx(bytes: &[u8]) -> Option<AepSummary> {
     let mut items: Vec<XmlItem> = Vec::new();
     let mut in_text_tag: Option<&'static str> = None;
     let mut in_tdsn = false;
+    let mut ignored_item_depth = 0usize;
+    let mut layr_depth = 0usize;
 
     loop {
         match reader.read_event() {
             Ok(XmlEvent::Start(e)) => {
                 let tag = e.name();
                 let local = tag.as_ref();
+                if ignored_item_depth > 0 {
+                    if local == "Item" {
+                        ignored_item_depth += 1;
+                    }
+                    continue;
+                }
+                if layr_depth > 0 {
+                    if local == "Layr" {
+                        layr_depth += 1;
+                    }
+                    continue;
+                }
                 if local == "Item" {
                     if state.items_visited < MAX_ITEMS {
                         state.items_visited += 1;
                         items.push(XmlItem::default());
+                    } else {
+                        ignored_item_depth = 1;
                     }
                 } else if local == "tdsn" {
                     in_tdsn = true;
@@ -146,6 +162,7 @@ pub fn parse_aepx(bytes: &[u8]) -> Option<AepSummary> {
                     if let Some(cur) = items.last_mut() {
                         cur.layers += 1;
                     }
+                    layr_depth = 1;
                 } else if local == "Utf8" || local == "string" {
                     in_text_tag = Some("utf8");
                 } else if local == "alas" {
@@ -172,6 +189,9 @@ pub fn parse_aepx(bytes: &[u8]) -> Option<AepSummary> {
                 }
             }
             Ok(XmlEvent::Empty(e)) => {
+                if ignored_item_depth > 0 || layr_depth > 0 {
+                    continue;
+                }
                 let tag = e.name();
                 let local = tag.as_ref();
                 if local == "head" {
@@ -201,6 +221,9 @@ pub fn parse_aepx(bytes: &[u8]) -> Option<AepSummary> {
                 }
             }
             Ok(XmlEvent::Text(t)) => {
+                if ignored_item_depth > 0 || layr_depth > 0 {
+                    continue;
+                }
                 if let Some(kind) = in_text_tag {
                     let content = t.xml10_content();
                     let trimmed = content.trim_matches('\0').trim();
@@ -233,6 +256,18 @@ pub fn parse_aepx(bytes: &[u8]) -> Option<AepSummary> {
             Ok(XmlEvent::End(e)) => {
                 let tag = e.name();
                 let local = tag.as_ref();
+                if ignored_item_depth > 0 {
+                    if local == "Item" {
+                        ignored_item_depth -= 1;
+                    }
+                    continue;
+                }
+                if layr_depth > 0 {
+                    if local == "Layr" {
+                        layr_depth -= 1;
+                    }
+                    continue;
+                }
                 if local == "Utf8" || local == "string" || local == "alas" {
                     in_text_tag = None;
                 } else if local == "tdsn" {
@@ -729,5 +764,26 @@ mod tests {
         bad.extend_from_slice(b"LIST\xFF\xFF\xFF\xFFFold");
         assert!(parse_aep(&bad).is_some());
         assert!(parse_project(b"not an aep file").is_none());
+    }
+
+    #[test]
+    fn aepx_ignores_layer_tdsn_names_and_overflow_items() {
+        use std::fmt::Write as _;
+        let mut xml = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8"?><AfterEffectsProject><Fold>
+            <Item><idta bdata="0004"/><Layr><tdsn><Utf8>ShouldNotBeCompName</Utf8></tdsn></Layr></Item>
+            <Item><idta bdata="0001"/><Fold>"#,
+        );
+        for _ in 0..(MAX_ITEMS + 5) {
+            let _ = write!(xml, r#"<Item><idta bdata="0007"/></Item>"#);
+        }
+        xml.push_str(r"</Fold></Item></Fold></AfterEffectsProject>");
+        let parsed = parse_project(xml.as_bytes()).unwrap();
+        assert_eq!(parsed.comps.len(), 1);
+        assert_eq!(parsed.comps[0].name, "");
+        assert_eq!(parsed.comps[0].layers, 1);
+        // Outer folder item must still close properly without being popped early by ignored children.
+        assert_eq!(parsed.folder_count, 1);
+        assert_eq!(parsed.footage_count, MAX_ITEMS - 2);
     }
 }
